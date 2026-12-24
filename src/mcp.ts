@@ -6,7 +6,7 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprot
 import { local } from "./browser.js";
 import { GhostwrightError } from "./errors.js";
 import { Flow, Ghostwright } from "./ghostwright.js";
-import { recipeName, type Recipe } from "./recipe.js";
+import { recipeName, type Recipe, type Step } from "./recipe.js";
 import { allowDomainPatterns, parseSecret } from "./secrets.js";
 import type { Action } from "./engine/session.js";
 import { Store } from "./store.js";
@@ -21,16 +21,22 @@ export interface McpOptions {
   replyMs?: number;
   /** hosts (and their subdomains) pages may go to: http and https on any port, or `host:port` that port only; none = no limit */
   allowDomains?: string[];
+  /** where skills that download save their files (default: <store>/downloads/<skill>/) */
+  downloads?: string;
+  /** let `do` upload files from outside the working folder (default: refused) */
+  allowUploadOutsideCwd?: boolean;
 }
 
 const PARAM_TYPES = new Set(["string", "number", "boolean"]);
 
 /** A saved flow's params as the input schema of its tool. */
-export function skillInputSchema(recipe: Pick<Recipe, "params">): Record<string, unknown> {
+export function skillInputSchema(recipe: Pick<Recipe, "params"> & { steps?: Step[] }): Record<string, unknown> {
   const props = (recipe.params?.properties || {}) as Record<string, { type?: string }>;
+  // a param that holds the path of a file a step uploads
+  const files = new Set((recipe.steps || []).filter(s => s.upload).map(s => /^\{\{\s*([A-Za-z_]\w*)\s*\}\}$/.exec(s.text || "")?.[1]));
   return {
     type: "object",
-    properties: Object.fromEntries(Object.entries(props).map(([k, s]) => [k, { type: PARAM_TYPES.has(s?.type || "") ? s.type : "string" }])),
+    properties: Object.fromEntries(Object.entries(props).map(([k, s]) => [k, { type: PARAM_TYPES.has(s?.type || "") ? s.type : "string", ...(files.has(k) ? { format: "file-path", description: "path of a file to upload, on the machine that runs this skill; it must be inside the working folder unless the server was started with --allow-upload-outside-cwd" } : {}) }])),
     required: [...(recipe.params?.required || [])],
     additionalProperties: false,
   };
@@ -58,15 +64,18 @@ const TOOLS = [
   { name: "view", description: "The current page as text, with [id]s for do().", inputSchema: { type: "object", properties: {} }, annotations: note("Read the page", { readOnlyHint: true }) },
   {
     name: "do",
-    description: "Do one thing on the page by element id from view(). Checked: ok only when the page shows the effect. Typed text may hold %param% (a param given to learn)__SECRETS__. Purchases are refused.",
+    description: "Do one thing on the page by element id from view(). When a click should give a file, pass download: true; without it a file that starts after your next call is not seen. A value taken from the page (a name, number, price or id you want a replay to use as it is THEN) must be read() first and used as %saved.<step>.<field>%: typing or choosing it here as plain text saves that one literal value in the skill. Checked: ok only when the page shows the effect. Typed text may hold %param% (a param given to learn)__SECRETS__, or %saved.<step>.<field>% (a value a read returned earlier in this recording; read() lists them). upload puts the file at path into a file input: path must be %param% (a param given to learn that holds a file path) and inside the working folder. A click or open that downloads is recorded as a download step. Purchases are refused.",
     inputSchema: {
       type: "object",
       properties: {
-        action: { enum: ["click", "type", "select", "press", "check", "uncheck", "hover", "scroll", "back", "wait"] },
+        action: { enum: ["click", "type", "select", "press", "check", "uncheck", "hover", "scroll", "back", "wait", "upload"] },
         id: { type: "integer", description: "element [id] from view()" },
         text: { type: "string", description: "for type" }, submit: { type: "boolean", description: "type: press Enter after" }, clear: { type: "boolean" },
         option: { type: "string", description: "for select" }, keys: { type: "string", description: "for press, e.g. Enter" },
         dy: { type: "number", description: "scroll pixels" }, ms: { type: "number", description: "wait" },
+        path: { type: "string", description: "for upload: %param% holding the file path (id is the file input, or the button that opens the file chooser)" },
+        download: { type: "boolean", description: "true when this click must give a file: the call waits for the download to begin (up to 60 s) and to finish, fails if none comes, and the skill waits for it on replay. Without it a file that starts after your next call is not seen" },
+        literal: { type: "boolean", description: "keep typed text, an option or an address exactly as given: no automatic reference to a value an earlier read() returned (when the text equals one, it is saved as a reference otherwise, and the reply says so)" },
       },
       required: ["action"],
     },
@@ -74,13 +83,13 @@ const TOOLS = [
   },
   {
     name: "read",
-    description: "Read data off the page. You read the answer from view() and pass it with a JSON Schema; Ghostwright checks it against the page and compiles it to a page read when it can. These shapes compile: an object of strings and numbers (its fields from one part of the page; values that sit in separate parts of the page are better read one at a time, each as a plain value), an object holding a list of such objects, a top-level list, or one plain value (strings should be the page's own text, one value per field, not empty; numbers must appear on the page as whole numbers). The view may shorten long text: copy what the page says, Ghostwright checks against the page's full text. The result says whether it compiled (replays then need no model) or not (a replay then returns needs_read: you read it from the view).",
+    description: "Read data off the page. You read the answer from view() and pass it with a JSON Schema; Ghostwright checks it against the page and compiles it to a page read when it can. While recording, the values it returns can be used by later do() text, open() addresses and choices as %saved.<step>.<field>% (the reply lists them); a later step that types, chooses or opens a value equal to one is saved with that reference, so a replay uses the value read in that run. These shapes compile: an object of strings and numbers (its fields from one part of the page; values that sit in separate parts of the page are better read one at a time, each as a plain value), an object holding a list of such objects, a top-level list, or one plain value (strings should be the page's own text, one value per field, not empty; numbers must appear on the page as whole numbers). The view may shorten long text: copy what the page says, Ghostwright checks against the page's full text. The result says whether it compiled (replays then need no model) or not (a replay then returns needs_read: you read it from the view).",
     inputSchema: { type: "object", properties: { what: { type: "string" }, schema: { type: "object", description: "JSON Schema of the answer" }, answer: { description: "the data, matching schema" } }, required: ["what", "schema", "answer"] },
     annotations: note("Read data from the page", { readOnlyHint: true }),
   },
   {
     name: "learn",
-    description: "Start recording a skill. params are example values you will type or open in this run; wherever one appears in what you do it becomes an input of the skill. Then open, do and read, then save.",
+    description: "Start recording a skill. When a click should give a file, pass download: true on that do(); without it a file that starts after your next call is not seen. params are example values you will type or open in this run; wherever one appears in what you do it becomes an input of the skill. Anything else you type or choose is saved as that one literal value: a value that comes from the page (a customer, an order number) has to be read() first and used as %saved.<step>.<field>%, or the skill is hardwired to what you saw. Then open, do and read, then save.",
     inputSchema: { type: "object", properties: { name: { type: "string", description: "a-z, 0-9 and - only" }, description: { type: "string", description: "what the skill does, shown to agents that use it" }, params: { type: "object", description: "example value per input (string, number or boolean), e.g. { \"query\": \"laptop\" }" } }, required: ["name", "description"] },
     annotations: note("Start recording a skill", { openWorldHint: false }),
   },
@@ -110,6 +119,7 @@ export async function runMcp(o: McpOptions = {}): Promise<void> {
     browser: local({ headless: !o.headed }), store, secrets, warnings: false,
     model: process.env.GHOSTWRIGHT_MODEL || undefined,
     allowedOrigins: origins.length ? origins : undefined,
+    allowUploadOutsideCwd: o.allowUploadOutsideCwd,
     onEvent: e => { if (e.type === "warning" && !(e as any).step) warned.push(e.message); },
   });
 
@@ -124,7 +134,7 @@ export async function runMcp(o: McpOptions = {}): Promise<void> {
     ...TOOLS.map(t => t.name === "do" ? { ...t, description: t.description.replace("__SECRETS__", names.length ? `, or a secret by name: ${names.map(n => `%${n}%`).join(", ")} (typed only on its own origin, never shown)` : " (no secrets are configured)") } : t),
     ...savedSkills().map(r => ({
       name: "skill_" + r.name,
-      description: String(r.meta?.description || `Replays the saved flow ${r.name}`) + " Replays with no model; on a failure it returns the failing step and the page view, and leaves the browser there." + (needsReader(r) ? " It has reads that need you: it returns needs_read with the page view." : ""),
+      description: String(r.meta?.description || `Replays the saved flow ${r.name}`) + " Replays with no model; on a failure it returns the failing step and the page view, and leaves the browser there." + (needsReader(r) ? " It has reads that need you: it returns needs_read with the page view." : "") + (r.steps.some(x => x.download) ? " It downloads files: the result lists each as downloads (path, name, size, url)." : ""),
       inputSchema: skillInputSchema(r),
       annotations: note(r.name, { destructiveHint: true }),
     })),
@@ -148,7 +158,8 @@ export async function runMcp(o: McpOptions = {}): Promise<void> {
       case "do": {
         const act_: Action = { action: String(a.action) };
         for (const k of ["id", "text", "submit", "clear", "option", "keys", "dy", "ms"]) if (a[k] !== undefined) (act_ as any)[k] = a[k];
-        return act(g, await g.do(act_, { record: true }));
+        if (act_.action === "upload") act_.files = a.path !== undefined ? [String(a.path)] : [];
+        return act(g, await g.do(act_, { record: true, literal: a.literal === true, download: a.download === true }));
       }
       case "read": {
         const plain = a.schema?.type !== "object";
@@ -158,7 +169,7 @@ export async function runMcp(o: McpOptions = {}): Promise<void> {
         const r = await g.extract(String(a.what), schema, { answer: plain ? { [key]: a.answer } : a.answer });
         if (plain && g.recorder) { if (!wrapped) wraps = 1; wrapped = true; }
         const compiled = r.meta.layer !== "model";
-        return text(g, { data: plain ? (r.data as any)[key] : r.data, compiled, layer: r.meta.layer, note: compiled ? "compiled: replays read this from the page with no model" : "not compiled: a replay returns needs_read with the page view, and you read it" });
+        return text(g, { data: plain ? (r.data as any)[key] : r.data, compiled, layer: r.meta.layer, ...(r.refs?.length ? { refs: r.refs, refs_note: "while recording, use these in later do() text, open() addresses and choices; the replay fills in the value this run reads" } : {}), note: compiled ? "compiled: replays read this from the page with no model" : "not compiled: a replay returns needs_read with the page view, and you read it" });
       }
       case "learn": {
         const n = String(a.name);
@@ -196,9 +207,9 @@ export async function runMcp(o: McpOptions = {}): Promise<void> {
   async function skill(g: Ghostwright, name: string, args: Record<string, unknown>): Promise<Result> {
     if (g.recorder) throw new GhostwrightError("flow_open", `still recording "${g.recorder.name}": save or discard it first`);
     try {
-      const r = await g.run(name, args, { deferReads: true });
+      const r = await g.run(name, args, { deferReads: true, downloadDir: o.downloads });
       const recipe = g.store.load(name)!;
-      const base = { output: unwrap(recipe, r.output), version: r.version, steps: r.steps, modelCalls: r.meta.modelCalls, ms: r.meta.ms };
+      const base = { output: unwrap(recipe, r.output), version: r.version, steps: r.steps, modelCalls: r.meta.modelCalls, ms: r.meta.ms, ...(r.downloads?.length ? { downloads: r.downloads } : {}) };
       // not an error: the steps ran; what is left is for the caller to read
       if (r.needsRead?.length) return text(g, { ok: false, status: "needs_read", note: "the steps ran; read what needs_read lists from its view, answering by its schema (the output below lacks it)", needs_read: r.needsRead, ...base });
       return text(g, { ok: true, ...base });

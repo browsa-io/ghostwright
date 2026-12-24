@@ -1,7 +1,7 @@
 // Ghostwright: act, observe, extract and agent over a compact page view;
 // flows recorded as recipes and replayed with no model.
 import { join } from "node:path";
-import type { Page } from "playwright-core";
+import type { Download, Page } from "playwright-core";
 import { local, type BrowserSource, type OpenedBrowser } from "./browser.js";
 import { findTokenCaptchas, injectToken, type CaptchaSolver } from "./captcha.js";
 import { BrowsaCloud, type CloudRun, type PushOptions, type PushResult, type RobotOptions } from "./cloud.js";
@@ -14,8 +14,8 @@ import { ActionError, ChallengeError, CostLimitError, GhostwrightError, NoModelE
 import { purchaseReason, SUBMIT_GUARD } from "./guard.js";
 import { defaultCacheDir, isTransient, parseJSON, resolveModel, retryDelay, type ModelClient, type ModelSpec, type Price } from "./model/index.js";
 import * as P from "./model/prompts.js";
-import { paramsSchema, recipeName, render, templatize, templatizePath, type Effect, type Recipe, type Step } from "./recipe.js";
-import { hostsOf, runFlow, shownTokens, type RunOptions, type RunResult } from "./replay.js";
+import { identifiers, paramsSchema, readLeaves, recipeName, render, templatize, templatizePath, templatizeReads, templatizeUrl, type Effect, type Recipe, type Step } from "./recipe.js";
+import { checkUploadPath, hostsOf, originOfUrl, place, runFlow, shownTokens, wholeLink, type RunOptions, type RunResult } from "./replay.js";
 import { coerce, toSchema, type JSONSchema, type SchemaLike } from "./schema.js";
 import { placeholders, planText, SecretNotAllowedError, Secrets, type SecretRef } from "./secrets.js";
 import { Store } from "./store.js";
@@ -35,6 +35,10 @@ export interface GhostwrightOptions {
   allowPurchases?: boolean;
   /** origins the page may go to ("example.com", "*.example.com", "https://app.example.com"); others are refused */
   allowedOrigins?: string[];
+  /** how long a recording `do(..., { download: true })` waits for the download to begin and finish (default 60000 ms) */
+  downloadTimeoutMs?: number;
+  /** let flows upload files from outside the working folder (default false: such a path is refused, when recording and when replaying) */
+  allowUploadOutsideCwd?: boolean;
   /** let pages open file: addresses (off: only http, https and about:blank are ever opened) */
   allowFileUrls?: boolean;
   /** the model provider's key (default: the provider's usual environment variable) */
@@ -154,6 +158,8 @@ export interface ExtractOptions {
 
 export interface ExtractOutcome<T> {
   data: T;
+  /** in a flow: the placeholders (`%saved.s3.order%`) that stand for the values this read returned, for later `act` / `do` text and `goto` addresses (at most 50) */
+  refs?: string[];
   meta: Meta & { layer: "model" | "fetch" | "page_json" | "css" };
 }
 
@@ -202,10 +208,18 @@ export interface Recorder {
   stamped: number;
   /** instructions that failed while recording: they are not in the flow */
   failed: string[];
+  /** the origin of the page each read ran on (a reference that is a whole address stays on it) */
+  origins?: Record<string, string>;
   /** per compiled read of a part of the page that changed after the action before it: the wait for the first change and the longest pause between changes (ms) */
   settle?: Record<string, { first: number; gap: number }>;
   /** reads of a list after the page was scrolled: only what the recording had scrolled to is read */
   scrollLists?: string[];
+  /** the values earlier reads returned, as `saved.<step>.<path>` -> text: a later step that uses one holds a reference to it */
+  reads?: Record<string, string>;
+  /** references made on their own (a value typed or opened that equals a read value): said in the reply and in save()'s warnings */
+  autoRefs?: { step: string; key: string; value: string }[];
+  /** identifier-like values (INV-100, 4521) a click or typed text carries that came from no param and no read */
+  literals?: { step: string; tokens: string[] }[];
 }
 
 export class Ghostwright {
@@ -225,6 +239,8 @@ export class Ghostwright {
   private solvedOn = -1;
   private lastCall: LastCall | null = null;
   private captchaSeen = new Set<string>();
+  /** every download any tab of the browser started, with when */
+  private dls: { at: number; d: Download }[] = [];
   private captchaSolves = 0;
 
   private constructor(o: GhostwrightOptions, opened: OpenedBrowser, session: PageSession, models: ModelClient[]) {
@@ -243,6 +259,10 @@ export class Ghostwright {
     session.allowedOrigins = o.allowedOrigins?.length ? o.allowedOrigins : null;
     session.secretInUrl = (url, names) => this.secrets.inUrl(url, names);
     session.secretPosted = (url, body, names) => this.secrets.carriedTo(url, body, names);
+    // downloads are watched in every tab of the browser (a link that opens a new tab and downloads there too)
+    const watch = (p: Page) => p.on("download", d => this.dls.push({ at: Date.now(), d }));
+    opened.context.pages().forEach(watch);
+    opened.context.on("page", watch);
     // a store made by an older version may be readable by others: owner only from now on
     this.store.tighten();
   }
@@ -298,7 +318,19 @@ export class Ghostwright {
   }
 
   /** @internal start/finish of a metered call */
-  begin(): { t0: number; u: Usage } { return { t0: Date.now(), u: { ...this.meter.total } }; }
+  begin(): { t0: number; u: Usage } { this.claimLate(); return { t0: Date.now(), u: { ...this.meter.total } }; }
+
+  /**
+   * @internal while recording: a download that began after the last click or address, before the next action or
+   * save, is that step's; it is marked `download: true` with how long after the step it began.
+   */
+  claimLate(): void {
+    const rec = this.recorder;
+    const last = rec?.steps[rec.steps.length - 1];
+    if (!rec || !last || last.download || (last.kind !== "click" && last.kind !== "navigate")) return;
+    const d = this.dls.find(x => x.at >= rec.lastAt);
+    if (d) { last.download = true; last.download_after_ms = d.at - rec.lastAt; }
+  }
   /** @internal */
   end(b: { t0: number; u: Usage }): Meta {
     const t = this.meter.total;
@@ -360,6 +392,8 @@ export class Ghostwright {
 
   /** Is a model configured? Without one, run() replays and nothing is repaired. */
   get hasModel(): boolean { return this.models.length > 0; }
+  /** @internal */
+  get allowUploadOutsideCwd(): boolean { return !!this.o.allowUploadOutsideCwd; }
   /** @internal */ get warn(): boolean { return this.o.warnings ?? true; }
 
   /** Debug info for the last model call: the view and prompt sent, the answer, the plan, tokens and cost. Secrets masked. */
@@ -375,25 +409,62 @@ export class Ghostwright {
   /** Opens a URL. In a flow, %param% placeholders are filled from the flow's params. */
   async goto(url: string): Promise<ActOutcome> {
     const b = this.begin();
-    const vars = this.recorder ? stringify(this.recorder.params) : {};
-    const real = url.replace(/%([A-Za-z_]\w*)%/g, (m, k) => (k in vars ? encodeURIComponent(vars[k]) : m));
+    const vars = this.recVars();
+    let real = url.replace(/%([A-Za-z_][\w.]*)%/g, (m, k) => (k in vars ? encodeURIComponent(vars[k]) : m));
+    // a reference that is the whole address is the address, on the origin it was read from or an allowed one
+    const whole = /^\s*%(saved\.[\w.]+)%\s*$/.exec(url);
+    if (whole && whole[1] in vars) {
+      try { real = wholeLink(vars[whole[1]], this.session.currentURL, this.recorder?.origins?.[whole[1].split(".")[1]], this.session.allowedOrigins); }
+      catch (e) { if (this.recorder) this.recorder.failed.push("open " + url); return { ok: false, action: "navigate", result: "", reason: (e as Error).message, meta: this.end(b) }; }
+    }
+    const t0 = Date.now();
     const r = await this.session.act({ action: "navigate", url: real });
+    await this.lateDownload(r, { action: "navigate" }, t0);
     const ok = r.status === "ok";
+    let note = "";
     if (r.status === "challenge") await this.handleChallenge(r.challenge?.kind || "unknown");
+    if (!ok && this.recorder) this.recorder.failed.push("open " + this.secrets.scrub(url.slice(0, 80)));
     if (ok && this.recorder) {
       const rec = this.recorder;
       rec.startUrl ??= real;
-      const tpl = url.replace(/%([A-Za-z_]\w*)%/g, (m, k) => (k in vars ? `{{${k}}}` : m));
-      rec.steps.push({ id: this.stepId(), kind: "navigate", url: templatize(tpl, rec.params) });
+      const tpl = url.replace(/%([A-Za-z_][\w.]*)%/g, (m, k) => (k in vars ? `{{${k}}}` : m));
+      const used: string[] = [];
+      const id = this.stepId();
+      rec.steps.push({ id, kind: "navigate", url: templatizeUrl(templatizeUrl(tpl, stringify(rec.params)), rec.reads ?? {}, used), ...(r.downloads.length ? { download: true as const } : {}) });
+      note = this.noteRefs(id, used);
       this.stamp();
       for (const h of hostsOf(this.session.currentURL)) rec.hosts.add(h);
     }
     this.tracer.write("goto", { url: real, status: r.status });
-    return { ok, action: this.secrets.scrub(r.action), result: this.secrets.scrub(r.text), reason: r.reason, meta: this.end(b) };
+    return { ok, action: this.secrets.scrub(r.action), result: this.secrets.scrub(r.text) + note, reason: r.reason, meta: this.end(b) };
   }
 
   /** @internal */
   stepId(): string { return "s" + ++this.recorder!.n; }
+
+  /** @internal a click or chosen option naming an identifier-like value (INV-100) that is no param and no reference is saved as that exact value: say so, and what to do */
+  noteLiterals(s: Step): string {
+    const rec = this.recorder;
+    const tokens = identifiers(s);
+    if (!rec || !tokens.length) return "";
+    (rec.literals ??= []).push({ step: s.id, tokens });
+    return `\nliteral: ${literalLine(s.id, tokens)}`;
+  }
+
+  /** @internal records and words the references a step made on their own (the caller can keep the literal with `literal: true`) */
+  noteRefs(step: string, used: string[]): string {
+    const rec = this.recorder;
+    if (!rec || !used.length) return "";
+    const lines = [...new Set(used)].map(k => {
+      const v = rec.reads?.[k] ?? "";
+      (rec.autoRefs ??= []).push({ step, key: k, value: v });
+      return `step ${step} uses {{${k}}}, the value read earlier (${JSON.stringify(v.slice(0, 40))}), where you gave exactly that text; a replay uses what that read returns then. To keep the literal, repeat the call with literal: true`;
+    });
+    return "\nreference: " + this.secrets.scrub(lines.join("\n"));
+  }
+
+  /** @internal what %name% can stand for while recording: the flow's params and the values its reads returned */
+  recVars(): Record<string, string> { return this.recorder ? { ...stringify(this.recorder.params), ...this.recorder.reads } : {}; }
 
   /**
    * Is a statement about the page true? One model call. `ok` is true only
@@ -421,6 +492,60 @@ export class Ghostwright {
   /** Waits until the page can be read: requests and layout quiet, content shown. */
   waitForReady(o: { timeoutMs?: number } = {}): Promise<{ ready: boolean; ms: number; reason?: string }> {
     return this.session.waitReady(o.timeoutMs ?? 15000);
+  }
+
+  /** @internal the downloads started since `t` (ms) in any tab */
+  downloadsSince(t: number): Download[] { return this.dls.filter(x => x.at >= t).map(x => x.d); }
+
+  /**
+   * @internal a download an action started a moment after it returned (a script that clicks a link when a fetch is
+   * done, or sets the address after a delay) counts as the action's effect: its name is added to `r.downloads`.
+   * Waits up to `ms` for it. shortcut: a download that starts later than that is not seen, when to upgrade: pages that start one more than 1.5 s after the click.
+   */
+  async lateDownload(r: ActResult, a: { action: string }, t0: number, ms?: number): Promise<void> {
+    if (r.status !== "ok") return;
+    const quiet = !r.view && !r.changes.length && !r.navigation;
+    const moved = !!r.navigation && !r.navigation.sameDocument;
+    const wait = ms ?? (["click", "press", "check", "uncheck"].includes(a.action) && !moved && !r.downloads.length && (r.newTabs.length > 0 || quiet || (r.settle.requestCount > 0 && !this.session.requestsInFlight)) ? 1500 : 0);
+    for (const until = Date.now() + wait; !this.downloadsSince(t0).length && Date.now() < until;) await new Promise(res => setTimeout(res, 100));
+    for (const d of this.downloadsSince(t0)) if (!r.downloads.includes(d.suggestedFilename())) r.downloads.push(d.suggestedFilename());
+  }
+
+  /** @internal waits until a download that began after `t0` has begun and finished; a reason when none came or it failed */
+  async awaitDownload(t0: number, ms: number): Promise<string | { at: number }> {
+    const until = Date.now() + ms;
+    while (!this.dls.some(x => x.at >= t0) && Date.now() < until) await new Promise(r => setTimeout(r, 100));
+    const first = this.dls.find(x => x.at >= t0);
+    if (!first) return `the action started no download within ${Math.round(ms / 1000)} s (download: true says it must); nothing was recorded for it`;
+    for (const { at, d } of this.dls) {
+      if (at < t0) continue;
+      const left = Math.max(1, until - Date.now());
+      let timer: NodeJS.Timeout | undefined;
+      const f = await Promise.race([d.failure(), new Promise<string>(r => { timer = setTimeout(() => r("did not finish in time"), left); })]).finally(() => clearTimeout(timer));
+      if (f) { await d.cancel().catch(() => undefined); return `the download of ${d.suggestedFilename()} ${f === "did not finish in time" ? f : "failed: " + f}; nothing was recorded for the action`; }
+    }
+    return first;
+  }
+
+  /**
+   * @internal uploads a file: into a file input directly; any other element (the styled button over a hidden
+   * input) is clicked and the file chooser it opens is answered. No chooser: the upload fails.
+   */
+  async upload(a: Action): Promise<ActResult> {
+    const r = await this.session.act(a);
+    if (r.status === "ok" || !/is not a file input/.test(r.reason || "")) return r;
+    const chooser = this.page.waitForEvent("filechooser", { timeout: 5000 });
+    chooser.catch(() => undefined);
+    const c = await this.session.act({ action: "click", id: a.id });
+    if (c.status !== "ok") return c;
+    const fail = (reason: string): ActResult => ({ ...c, status: "failed", reason, text: `after: upload [${a.id}]\nfailed: ${reason}` });
+    let fc: Awaited<typeof chooser>;
+    try { fc = await chooser; } catch { return fail(`element [${a.id}] is not a file input and clicking it opened no file chooser`); }
+    try { await fc.setFiles(a.files!); } catch (e) { return fail("upload failed: " + (e as Error).message); }
+    const held = await fc.element().evaluate((el: any) => Array.from(el.files || []).map((f: any) => f.name).join("\n")).catch(() => undefined);
+    const want = a.files!.map(f => f.split(/[\\/]/).pop()).join("\n");
+    if (held !== undefined && held !== want) return fail(`upload: the page's input holds ${JSON.stringify(held)} after the upload, not ${JSON.stringify(want)}`);
+    return { ...c, action: `upload [${a.id}] ${a.files!.length} file(s) (through the file chooser)`, text: c.text.replace(/^after: .*/, `after: upload [${a.id}] ${a.files!.length} file(s)`) };
   }
 
   /** @internal after an action that opened a tab: work in that tab from now on */
@@ -458,7 +583,7 @@ export class Ghostwright {
    */
   async act(instruction: string, o: { variables?: Record<string, unknown> } = {}): Promise<ActOutcome> {
     const b = this.begin();
-    const vars = { ...stringify(this.recorder?.params || {}), ...stringify(o.variables || {}) };
+    const vars = { ...this.recVars(), ...stringify(o.variables || {}) };
     // the secrets this instruction names, and no others
     const allowed = new Set(placeholders(instruction).filter(n => this.secrets.has(n)));
     const ex = await this.actCore(instruction, vars, allowed);
@@ -587,7 +712,7 @@ export class Ghostwright {
 
   /** @internal secrets stay %name%; plain variables are shown with their values */
   showVars(text: string, vars: Record<string, string>): string {
-    return text.replace(/%([A-Za-z_]\w*)%/g, (m, k: string) => (this.secrets.has(k) || !(k in vars) ? m : vars[k]));
+    return text.replace(/%([A-Za-z_][\w.]*)%/g, (m, k: string) => (this.secrets.has(k) || !(k in vars) ? m : vars[k]));
   }
 
   private hints(allowed: Set<string>): string {
@@ -674,18 +799,23 @@ export class Ghostwright {
       case "click": if (d.id == null && d.x != null) { a.x = Number(d.x); a.y = Number(d.y); } break;
     }
     const control = a.id != null && !!this.session.last?.byId.get(a.id)?.interactive;
+    const t0 = Date.now();
     const r = await this.session.act(a);
     if (r.status === "challenge") await this.handleChallenge(r.challenge?.kind || "unknown");
+    await this.lateDownload(r, a, t0);
     const chk = checkEffect(a, r, null, { control });
     if (chk.ok) await this.followNewTab(r);
     const steps: Step[] = [];
     const params = this.recorder?.params ?? stepParams;
+    let note = "";
     if (chk.ok && params) {
-      const s = toStep(a, target, recipeText, chk.effect, goal, params, this.session.currentURL);
-      if (s) { s.id = this.recorder ? this.stepId() : ""; steps.push(s); }
+      const used: string[] = [];
+      const s = toStep(a, target, recipeText, chk.effect, goal, params, this.session.currentURL, this.recorder?.reads, used);
+      if (s) { if (r.downloads.length) s.download = true; s.id = this.recorder ? this.stepId() : ""; steps.push(s); if (this.recorder) note = this.noteRefs(s.id, used) + this.noteLiterals(s); }
       if (this.recorder) for (const h of hostsOf(this.session.currentURL)) this.recorder.hosts.add(h);
     }
     this.notePlan({ action: r.action, ok: chk.ok, reason: chk.reason, target, effect: chk.effect, status: r.status });
+    if (note) r.text += note;
     return { ok: chk.ok, reason: chk.reason, action: r.action, result: r, steps, ...(dialogText != null ? { dialogText } : {}) };
   }
 
@@ -693,13 +823,13 @@ export class Ghostwright {
    * Runs an action you spell out yourself (no model), e.g. { action: "click", role: "button", name: "Save" }.
    * A flow does not record it, except with `record: true` (the MCP server): then an action that worked is a step, by element id.
    */
-  async do(a: Action, o: { record?: boolean } = {}): Promise<ActOutcome> {
+  async do(a: Action, o: { record?: boolean; /** this action must give a file: wait for the download to begin (up to `downloadTimeoutMs`) and finish, fail if none comes; the step is saved with the measured delay */ download?: boolean; /** keep a typed text, option or address as typed: no automatic reference to a value an earlier read returned */ literal?: boolean } = {}): Promise<ActOutcome> {
     const b = this.begin();
     const rec = o.record ? this.recorder : null;
     let recipeText: string | undefined;
     // %name% in typed text: a flow param, or a secret typed as one (its origin rule holds); anything else is refused
     if (a.action === "type" && typeof a.text === "string" && placeholders(a.text).length) {
-      const plan = planText(a.text, stringify(rec?.params ?? {}), this.secrets, new Set(placeholders(a.text).filter(n => this.secrets.has(n))));
+      const plan = planText(a.text, this.recVars(), this.secrets, new Set(placeholders(a.text).filter(n => this.secrets.has(n))));
       const left = placeholders(plan.recipe);
       if (left.length) return { ok: false, action: "type", result: "", reason: `the text holds ${left.map(n => `%${n}%`).join(", ")}, which is not a secret here; nothing was typed`, meta: this.end(b) };
       recipeText = plan.recipe;
@@ -709,22 +839,48 @@ export class Ghostwright {
     }
     // the same for a dropdown option (a param, never a secret)
     if (a.action === "select" && typeof a.option === "string" && placeholders(a.option).length) {
-      const plan = planText(a.option, stringify(rec?.params ?? {}), this.secrets, new Set());
+      const plan = planText(a.option, this.recVars(), this.secrets, new Set());
       const left = placeholders(plan.recipe);
       if (left.length) return { ok: false, action: "select", result: "", reason: `the option holds ${left.map(n => `%${n}%`).join(", ")}, which is not a param here; nothing was selected`, meta: this.end(b) };
       a = { ...a, option: await plan.resolve(this.session.currentURL) };
     }
+    // upload in a flow: one file, its path a %param% (a saved flow never holds a path of its own), inside the working folder
+    if (a.action === "upload" && o.record) {
+      const refuse = (reason: string) => ({ ok: false, action: "upload", result: "", reason: `${reason}; nothing was uploaded`, meta: this.end(b) });
+      if (a.files?.length !== 1) return refuse("upload takes one file: its path, or a %param% that holds it");
+      const plan = planText(a.files[0], this.recVars(), this.secrets, new Set());
+      const left = placeholders(plan.recipe);
+      if (left.length) return refuse(`the path holds ${left.map(n => `%${n}%`).join(", ")}, which is not a param here`);
+      const path = await plan.resolve(this.session.currentURL);
+      if (rec) {
+        recipeText = templatize(plan.recipe, rec.params);
+        if (!/\{\{[^}]+\}\}/.test(recipeText)) return refuse("a saved flow takes the file as an input: give its path as a param (learn params, or flow params) and write the path as %name%");
+      }
+      try { a = { ...a, files: [checkUploadPath(path, this.o.allowUploadOutsideCwd)] }; } catch (e) { return refuse((e as Error).message); }
+    }
     const target = rec && a.id ? await this.session.locators(a.id) : null;
-    const r = await this.session.act(a);
+    const t0 = Date.now();
+    const r = a.action === "upload" ? await this.upload(a) : await this.session.act(a);
+    const tAct = Date.now();
     if (r.status === "challenge") await this.handleChallenge(r.challenge?.kind || "unknown");
+    await this.lateDownload(r, a, t0);
+    let late = 0;
+    if (o.download && rec && r.status === "ok") {
+      const why = await this.awaitDownload(t0, this.o.downloadTimeoutMs ?? 60000);
+      if (typeof why === "string") { rec.failed.push(this.secrets.scrub(r.action)); return { ok: false, action: this.secrets.scrub(r.action), result: this.secrets.scrub(r.text), reason: why, meta: this.end(b) }; }
+      late = Math.max(0, why.at - tAct);
+      for (const d of this.downloadsSince(t0)) if (!r.downloads.includes(d.suggestedFilename())) r.downloads.push(d.suggestedFilename());
+    }
     const chk = checkEffect(a, r, null);
     if (chk.ok) await this.followNewTab(r);
+    let note = "";
     if (rec && chk.ok) {
-      const s = toStep(a, target, recipeText, chk.effect, this.secrets.scrub(r.action), rec.params, this.session.currentURL);
-      if (s) { s.id = this.stepId(); rec.steps.push(s); this.stamp(); for (const h of hostsOf(this.session.currentURL)) rec.hosts.add(h); }
+      const used: string[] = [];
+      const s = toStep(a, target, recipeText, chk.effect, this.secrets.scrub(r.action), rec.params, this.session.currentURL, o.literal ? undefined : rec.reads, used);
+      if (s) { if (r.downloads.length) s.download = true; if (o.download && late) s.download_after_ms = late; s.id = this.stepId(); rec.steps.push(s); note = this.noteRefs(s.id, used) + (o.literal ? "" : this.noteLiterals(s)); this.stamp(); for (const h of hostsOf(this.session.currentURL)) rec.hosts.add(h); }
       else rec.failed.push(this.secrets.scrub(r.action));
-    }
-    return { ok: chk.ok, action: this.secrets.scrub(r.action), result: this.secrets.scrub(r.text), reason: chk.reason, meta: this.end(b) };
+    } else if (rec) rec.failed.push(this.secrets.scrub(r.action));
+    return { ok: chk.ok, action: this.secrets.scrub(r.action), result: this.secrets.scrub(r.text) + note, reason: chk.reason, meta: this.end(b) };
   }
 
   // ---- observe ------------------------------------------------------------------
@@ -803,6 +959,7 @@ export class Ghostwright {
       }
     }
     let layer: ExtractOutcome<T>["meta"]["layer"] = "model";
+    let refs: string[] | undefined;
     const rec = this.recorder;
     const id = rec ? this.stepId() : "x";
     // read the same data off the page itself: its own full text, not the
@@ -840,9 +997,16 @@ export class Ghostwright {
       else rec.steps.push({ id, kind: "extract", from: "page", how: { model: true }, schema_ref: "output", goal: instruction, output_schema: sch.json });
       this.stamp();
       mergeOutput(rec.output, sch.json);
+      // what this read returned can be used by later steps (%saved.<step>.<field>%)
+      const placed: Record<string, unknown> = {};
+      place(placed, value, undefined); // the value is shaped like the output already
+      (rec.origins ??= {})[id] = originOfUrl(this.session.currentURL);
+      const leaves = readLeaves(id, placed);
+      Object.assign((rec.reads ??= {}), leaves);
+      if (Object.keys(leaves).length) refs = Object.keys(leaves).slice(0, 50).map(k => `%${k}%`);
     }
     this.tracer.write("extract", { instruction, layer });
-    return { data: value as T, meta: { ...this.end(b), layer } };
+    return { data: value as T, ...(refs ? { refs } : {}), meta: { ...this.end(b), layer } };
   }
 
   private async extractFromHtml(instruction: string, sch: SchemaLike, o: ExtractOptions): Promise<{ value: unknown }> {
@@ -900,7 +1064,7 @@ export class Ghostwright {
     const st = { repeatNote: 2, repeatStop: 4, idleNote: 3, idleStop: 6, ...(o.stall || {}) };
     const hybrid = o.mode === "hybrid";
     const system = hybrid ? P.AGENT_SYSTEM + "\n" + P.AGENT_HYBRID : P.AGENT_SYSTEM;
-    const vars = stringify(this.recorder?.params || {});
+    const vars = this.recVars();
     const history: string[] = [];
     const seen = new Map<string, number>();
     let idle = 0, emptyAnswers = 0, uncited = 0;
@@ -1117,6 +1281,8 @@ export class Flow {
   extract<T = any>(instruction: string, schema: unknown, o?: { budget?: number; waitMs?: number }) { return this.gw.extract<T>(instruction, schema, o); }
   /** Finds elements that match a request (not recorded). */
   observe(request: string) { return this.gw.observe(request); }
+  /** Runs an action you spell out (no model), e.g. { action: "upload", id, files: ["%file%"] } with `file` a param holding a path; recorded as a step when it worked. */
+  do(a: Action, o: { /** this action must give a file: recording waits for the download to begin (up to `downloadTimeoutMs`, 60 s) and to finish, and fails the action if none comes */ download?: boolean; /** keep typed text, an option or an address as given: no automatic reference to a value read earlier */ literal?: boolean } = {}) { return this.gw.do(a, { record: true, literal: o.literal, download: o.download }); }
   /** Runs a multi-step task; every action of the run is recorded as a step. */
   agent(task: string, o?: AgentOptions) { return this.gw.agent(task, o); }
 
@@ -1127,6 +1293,7 @@ export class Flow {
   async save(o: { repair?: "auto" | "review" | "off"; /** at most this many steps repaired in one run (default: every step, at least 3, at most 20) */ maxRepairs?: number } = {}): Promise<Recipe> {
     const rec = this.gw.recorder;
     if (!rec || rec.name !== this.name) throw new GhostwrightError("flow_closed", `flow "${this.name}" is not recording`);
+    this.gw.claimLate();
     if (!rec.steps.length) throw new GhostwrightError("flow_empty", `flow "${this.name}" has no steps`);
     if (rec.failed.length) this.gw.warning(`flow "${this.name}": ${rec.failed.length} instruction${rec.failed.length === 1 ? "" : "s"} failed while recording and ${rec.failed.length === 1 ? "is" : "are"} not in the saved flow, so replays will not do ${rec.failed.length === 1 ? "it" : "them"}: ${rec.failed.map(x => JSON.stringify(x.slice(0, 80))).join(", ")}`);
     const prev = this.gw.store.load(rec.name);
@@ -1134,12 +1301,15 @@ export class Flow {
     const lists = Object.entries(rec.output.properties || {}).filter(([, s]: any) => s.type === "array").map(([k]) => k);
     const lastExtract = [...rec.steps].reverse().find(s => s.kind === "extract");
     if (lastExtract) for (const k of lists) assertions.push({ after: lastExtract.id, expr: `output.${k}.length >= 1` });
+    // a read whose value a later step uses is kept under its step id, for the run to resolve it
+    const used = new Set([...JSON.stringify(rec.steps).matchAll(/\{\{saved\.([a-z][a-z0-9_]*)\./g)].map(m => m[1]));
+    for (const st of rec.steps) if (st.kind === "extract" && used.has(st.id)) st.save_as = st.id;
     const recipe: Recipe = this.gw.secrets.safeRecipe({
       name: rec.name,
       version: (prev?.version ?? 0) + 1,
       params: paramsSchema(rec.params),
       output: rec.output,
-      ...(rec.startUrl ? { start_url: templatize(rec.startUrl, rec.params) } : {}),
+      ...(rec.startUrl ? { start_url: templatizeUrl(rec.startUrl, stringify(rec.params)) } : {}),
       steps: rec.steps,
       ...(assertions.length ? { assertions } : {}),
       // a flow that types secrets keeps its repairs for review unless told otherwise
@@ -1150,6 +1320,18 @@ export class Flow {
       const message = `flow "${recipe.name}": read ${id} reads a list after a scroll step; a replay scrolls as recorded and reads what that loads, so a list behind infinite scroll is read only as far as this recording scrolled`;
       this.gw.emit({ type: "warning", flow: recipe.name, message });
       this.gw.tracer.write("warning", { flow: recipe.name, step: id, message });
+      if (this.gw.warn) console.warn("[ghostwright] " + message);
+    }
+    for (const r of rec.autoRefs || []) {
+      const message = `flow "${recipe.name}": step ${r.step} uses {{${r.key}}}, the value read earlier, because what was typed or opened equals it (${JSON.stringify(r.value.slice(0, 40))}); if that was meant as the literal text, record the step again with literal: true`;
+      this.gw.emit({ type: "warning", flow: recipe.name, message });
+      this.gw.tracer.write("warning", { flow: recipe.name, step: r.step, message });
+      if (this.gw.warn) console.warn("[ghostwright] " + message);
+    }
+    for (const l of rec.literals || []) {
+      const message = `flow "${recipe.name}": ${literalLine(l.step, l.tokens)}`;
+      this.gw.emit({ type: "warning", flow: recipe.name, message });
+      this.gw.tracer.write("warning", { flow: recipe.name, step: l.step, message });
       if (this.gw.warn) console.warn("[ghostwright] " + message);
     }
     for (const [id, st] of Object.entries((rec.settle || {}) as Record<string, { gap?: number }>)) {
@@ -1179,6 +1361,11 @@ export class Flow {
 }
 
 // ---- helpers ------------------------------------------------------------------------
+
+/** @internal the one line that says a step holds an identifier-like value as it is, and what to do */
+export function literalLine(step: string, tokens: string[]): string {
+  return `step ${step} is saved with the exact value ${tokens.map(t => JSON.stringify(t)).join(", ")}: if it depends on the input, discard this step's recording, read() the value, then click using %saved.sN.path% (or pass it as an input)`;
+}
 
 /** What an action did, in a few words: navigated, changed, no change; for typing, what the field now holds. */
 export function effectVerdict(d: { action: string; id?: number }, ex: { ok: boolean; reason?: string; result: ActResult }): string {
@@ -1371,20 +1558,25 @@ function safePath(u: string): string | undefined {
 }
 
 /** A recipe step for an action that worked. */
-export function toStep(a: Action, target: Target | null, recipeText: string | undefined, effect: Effect, goal: string, params: Record<string, unknown>, pageURL: string): Step | null {
+export function toStep(a: Action, target: Target | null, recipeText: string | undefined, effect: Effect, goal: string, params: Record<string, unknown>, pageURL: string, reads?: Record<string, string>, used?: string[]): Step | null {
+  // a param, else a value an earlier read returned, becomes a placeholder
+  const tz = (s: string) => templatizeReads(templatize(s, params), reads, used);
+  const pv = stringify(params as Record<string, unknown>);
+  const tu = (s: string) => templatizeUrl(templatizeUrl(s, pv), reads ?? {}, used);
   // locators that contain a param value replay with the next run's value
-  const tg = target ? (Object.fromEntries(Object.entries(target).map(([k, v]) => [k, k === "xpath" ? v : templatize(String(v), params)])) as Target) : undefined;
-  const base = { id: "", goal: goal.slice(0, 500), effect: effect.kind === "navigate" && effect.path ? { ...effect, path: templatizePath(effect.path, params) } : effect };
+  const tg = target ? (Object.fromEntries(Object.entries(target).map(([k, v]) => [k, k === "xpath" ? v : tz(String(v))])) as Target) : undefined;
+  const base = { id: "", goal: goal.slice(0, 500), effect: effect.kind === "navigate" && effect.path ? { ...effect, path: templatizeUrl(templatizePath(effect.path, params), reads ?? {}, used) } : effect };
   switch (a.action) {
     case "click": return tg ? { ...base, kind: "click", target: tg } : null;
     case "check":
     case "uncheck": return tg ? { ...base, kind: "click", target: tg, state: a.action === "check" ? "checked" : "unchecked" } : null;
     case "hover": return tg ? { ...base, kind: "wait", for: { target: tg }, hover: true } : null;
-    case "type": return tg ? { ...base, kind: "type", target: tg, text: templatize(recipeText ?? a.text ?? "", params), clear: a.clear, submit: a.submit || undefined } : null;
-    case "select": return tg ? { ...base, kind: "select", target: tg, value: templatize(a.option || "", params) } : null;
+    case "type": return tg ? { ...base, kind: "type", target: tg, text: tz(recipeText ?? a.text ?? ""), clear: a.clear, submit: a.submit || undefined } : null;
+    case "upload": return tg ? { ...base, kind: "type", target: tg, text: recipeText ?? "", upload: true } : null;
+    case "select": return tg ? { ...base, kind: "select", target: tg, value: tz(a.option || "") } : null;
     case "press": return { ...base, kind: "press", keys: a.keys };
     case "scroll": return { ...base, kind: "scroll", value: a.to ?? String(a.dy ?? 600), ...(tg && (a.to || a.dy) ? { target: tg } : {}) };
-    case "navigate": return { ...base, kind: "navigate", url: templatize(a.url || pageURL, params) };
+    case "navigate": return { ...base, kind: "navigate", url: tu(a.url || pageURL) };
     case "wait": return { ...base, kind: "wait", timeout_ms: Math.max(100, a.ms || 100) };
   }
   return null;

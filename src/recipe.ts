@@ -57,10 +57,16 @@ export interface Step {
   hover?: boolean;
   /** Ghostwright: this step's action opens a JavaScript dialog (alert, confirm), answered this way */
   dialog?: "accept" | "dismiss";
+  /** Ghostwright: a `type` step that puts the file at `text` (a {{param}} path) into a file input */
+  upload?: true;
+  /** Ghostwright: this step's action starts a download: a replay waits for it to finish and saves it */
+  download?: true;
   /** Ghostwright: the text typed into a prompt() when accepted ({{param}}, or a secret token) */
   dialog_text?: string;
   /** Ghostwright: how long after the step before it this step was done when recorded (ms); a replay waits about that long for its element before it gives up */
   after_ms?: number;
+  /** a step that downloads: how long after the step the download began (ms); a replay waits for the start twice that, at least 5 s */
+  download_after_ms?: number;
   /** Ghostwright: the output schema of this extract */
   output_schema?: JSONSchema;
 }
@@ -87,9 +93,9 @@ export function recipeName(s: string): string {
   return n;
 }
 
-/** Fills {{param}} and {{json:param}}. {{secret:name}} is left to the caller. */
+/** Fills {{param}} and {{json:param}}, and {{saved.<step>.<field>}} (a value read earlier in the run). {{secret:name}} is left to the caller. */
 export function render(s: string, params: Record<string, unknown>): string {
-  return s.replace(/\{\{\s*(json:)?([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g, (m, json: string | undefined, k: string) => {
+  return s.replace(/\{\{\s*(json:)?([A-Za-z_][A-Za-z0-9_.]*)\s*\}\}/g, (m, json: string | undefined, k: string) => {
     if (!(k in params)) return m;
     const v = params[k];
     return json ? JSON.stringify(v) : String(v);
@@ -107,6 +113,53 @@ export function templatize(s: string, params: Record<string, unknown>): string {
     }
   }
   return out;
+}
+
+/** The scalar leaves of what a read put in the output, as `saved.<step>.<path>` -> text. shortcut: at most 200 leaves, keys of letters, digits and _ only, when to upgrade: a read with more values or odd keys that later steps use. */
+/**
+ * The identifier-like tokens (3+ characters, a digit in them: INV-100, 4521) of what a click or a chosen option
+ * names, that are no param and no reference. Typed text is not looked at: dates, zip codes and phone numbers are plain input.
+ */
+export function identifiers(s: Step): string[] {
+  const text = s.kind === "click" ? s.target?.name : s.kind === "select" ? s.value : undefined;
+  return [...new Set((String(text ?? "").replace(/\{\{[^}]*\}\}/g, " ").match(/[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*/g) || []).filter(t => t.length >= 3 && /\d/.test(t)))].slice(0, 3);
+}
+
+export function readLeaves(step: string, placed: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  const walk = (v: unknown, path: string) => {
+    if (Object.keys(out).length >= 200 || !/^[\w.]+$/.test(path)) return;
+    if (typeof v === "string" || typeof v === "number") { if (String(v).trim()) out[`saved.${step}.${path}`] = String(v); }
+    else if (v && typeof v === "object") for (const [k, x] of Object.entries(v)) walk(x, path ? `${path}.${k}` : k);
+  };
+  for (const [k, v] of Object.entries((placed && typeof placed === "object" ? placed : {}) as object)) walk(v, k);
+  return out;
+}
+
+/**
+ * A recorded text that is, as a whole, a value an earlier read returned, written as {{saved.<step>.<path>}}.
+ * Only whole texts: a value inside a longer text (a memo that mentions 12) is left as typed. `used` gets the keys.
+ * (Values of 2+ characters; the first read's value wins when two reads returned the same text.)
+ */
+export function templatizeReads(s: string, reads: Record<string, string> | undefined, used?: string[]): string {
+  for (const [k, v] of Object.entries(reads || {})) if (v.length >= 2 && s === v) { used?.push(k); return `{{${k}}}`; }
+  return s;
+}
+
+/**
+ * An address with each value (a param, or a read's value) that stands in it as a whole path segment or a whole
+ * query value written as {{key}}; never inside the scheme, host or port, never inside a longer segment.
+ */
+export function templatizeUrl(u: string, vals: Record<string, string>, used?: string[]): string {
+  const entries = Object.entries(vals).filter(([, v]) => v.length >= 2);
+  if (!entries.length) return u;
+  const dec = (x: string) => { try { return decodeURIComponent(x.replace(/\+/g, " ")); } catch { return x; } };
+  const ref = (x: string) => { const d = dec(x); const e = entries.find(([, v]) => v === d || v === x); if (e) used?.push(e[0]); return e ? `{{${e[0]}}}` : x; };
+  const m = /^([a-z][a-z0-9+.-]*:\/\/[^/?#]*)?([^?#]*)(\?[^#]*)?(#.*)?$/i.exec(u);
+  if (!m) return u;
+  const path = m[2].split("/").map(ref).join("/");
+  const query = m[3] ? "?" + m[3].slice(1).split("&").map(kv => { const i = kv.indexOf("="); return i < 0 ? kv : kv.slice(0, i + 1) + ref(kv.slice(i + 1)); }).join("&") : "";
+  return (m[1] ?? "") + path + query + (m[4] ?? "");
 }
 
 /** The ways a value shows up in a URL path: as is, encoded, or as a slug in any case. */
@@ -150,7 +203,7 @@ export function pathMatches(want: string, got: string, params: Record<string, un
 
 function segmentRe(seg: string, params: Record<string, unknown>): RegExp {
   let re = "", last = 0;
-  for (const m of seg.matchAll(/\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}|\d+/g)) {
+  for (const m of seg.matchAll(/\{\{\s*([A-Za-z_][A-Za-z0-9_.]*)\s*\}\}|\d+/g)) {
     re += escapeRe(seg.slice(last, m.index));
     if (m[1]) re += m[1] in params ? `(?:${pathForms(String(params[m[1]])).map(escapeRe).join("|")})` : "[^/]+";
     else re += "\\d+";

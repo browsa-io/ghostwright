@@ -192,7 +192,8 @@ export function totpCode(seed: string, now = Date.now()): string {
   return String(n % 1e6).padStart(6, "0");
 }
 
-const PLACEHOLDER = /%([A-Za-z_][A-Za-z0-9_]*)%/g;
+// a dot is for %saved.<step>.<field>%, a value read earlier in the flow
+const PLACEHOLDER = /%([A-Za-z_][A-Za-z0-9_.]*)%/g;
 /** a secret token in a recipe */
 export const TOKEN = /\{\{\s*(secret|totp)\s*:\s*([A-Za-z0-9_]{1,64})(?::(username|password))?\s*\}\}/g;
 

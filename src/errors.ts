@@ -86,7 +86,7 @@ export class ActionError extends GhostwrightError {
   }
 }
 
-/** A flow replay failed. `code`: site_changed, invalid_output, blocked (a safety guard refused a step), needs_review (a repair waits as a draft), params_invalid, not_found. */
+/** A flow replay failed. `code`: site_changed, invalid_output, blocked (a safety guard refused a step), needs_review (a repair waits as a draft), params_invalid, not_found, read_missing (a step uses a value an earlier read did not return), upload_refused (the file is missing, too big, unreadable or outside the working folder), download_failed (a download failed or did not finish in time). */
 export class FlowError extends GhostwrightError {
   step?: string;
   constructor(code: string, message: string, step?: string) {

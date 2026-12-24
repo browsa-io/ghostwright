@@ -43,7 +43,7 @@ CLI: `npx ghostwright list`, `run <flow> key=value`, `rollback <flow>`, `view <u
 |---|---|---|
 | `navigate` | opens an address | `url` |
 | `click` | clicks; with `state` it checks or unchecks | `target`, `state`, `effect` |
-| `type` | types into a field | `target`, `text`, `clear`, `submit` |
+| `type` | types into a field; with `upload` it puts the file at `text` (a `{{param}}` path) into a file input | `target`, `text`, `clear`, `submit`, `upload` |
 | `select` | chooses an option of a `<select>` | `target`, `value` |
 | `press` | presses keys | `keys` |
 | `scroll` | scrolls by pixels, or to `"top"`, `"bottom"`, `"50%"`; with a `target`, inside that box | `value`, `target` |
@@ -74,6 +74,8 @@ Extract steps read by CSS may carry, in `how`: `match` (per field, a pattern wit
 
 A step may also carry `after_ms` (how long after the step before it this one was done when recorded: a replay waits about one and a half times that for its element) and `dialog` (`"accept"` or `"dismiss"`: the answer to the JavaScript dialog the step opens).
 
+Ghostwright fields on a step, read by local replays and not part of the shared schema (the schema allows extra fields on a step; Browsa's own replay ignores them, so `push()` refuses a flow with an `upload` or `download` step, and one that uses `{{saved...}}`, which Browsa's replay does not resolve: such a flow replays locally only): `upload: true` (a `type` step), `download: true` (a step whose action starts a download), `save_as` (on an extract step whose values a later step uses; `saved.<save_as>` holds what the read put in the output).
+
 ## Placeholders
 
-`{{name}}` is a param of the run. `{{secret:NAME}}`, `{{secret:NAME:password}}` and `{{totp:NAME}}` are secrets by name, only in the `text` of `type` steps; a recipe never holds a secret's value.
+`{{name}}` is a param of the run. `{{saved.<step>.<path>}}` is a value an earlier read returned in this run (`{{saved.s2.rows.0.invoice}}`); it works in the same places as a param: typed text, an option, an address, a locator. In an address the value is percent-encoded; in typed text it is inserted as plain text. The read step carries `save_as: "<step>"`. `{{secret:NAME}}`, `{{secret:NAME:password}}` and `{{totp:NAME}}` are secrets by name, only in the `text` of `type` steps; a recipe never holds a secret's value.

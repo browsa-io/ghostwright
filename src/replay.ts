@@ -2,14 +2,17 @@
 // acts, and checks the effect. A step that breaks is repaired with one model
 // call; the repaired recipe becomes the active version only after the whole
 // run passed (output valid, assertions true).
+import { accessSync, constants, mkdirSync, realpathSync, existsSync, statSync } from "node:fs";
+import { basename, join, resolve, sep } from "node:path";
+import type { Download } from "playwright-core";
 import { compileExtract, readDom, ReadChanged, readJSON, regionsOf } from "./compile.js";
 import type { Action, Target } from "./engine/session.js";
 import { FlowError, GhostwrightError, SecretOriginError } from "./errors.js";
 import { checkEffect, type Ghostwright, type Meta } from "./ghostwright.js";
 import * as P from "./model/prompts.js";
-import { evaluate, pathMatches, render, type Recipe, type Step } from "./recipe.js";
+import { evaluate, identifiers, pathMatches, readLeaves, render, type Recipe, type Step } from "./recipe.js";
 import { coerce, toSchema, validate } from "./schema.js";
-import { SecretNotAllowedError, TOKEN } from "./secrets.js";
+import { originAllowed, SecretNotAllowedError, TOKEN } from "./secrets.js";
 
 export interface RunOptions {
   /** repair broken steps with the model (default: the recipe's repair mode, "auto") */
@@ -21,6 +24,22 @@ export interface RunOptions {
    * for the caller to read (the MCP server, where the calling agent is the model).
    */
   deferReads?: boolean;
+  /** where steps that download save their files (default: <store>/downloads/<flow>/) */
+  downloadDir?: string;
+  /** the longest to wait for a download to finish once its step has run (default 60000 ms); a slower one fails the step */
+  downloadTimeoutMs?: number;
+}
+
+/** A file a step downloaded in a run. */
+export interface DownloadedFile {
+  /** where it was saved (absolute) */
+  path: string;
+  /** the file's name there (made safe: no folders, no leading dot; a name already taken gets -1, -2 ...) */
+  name: string;
+  /** bytes */
+  size: number;
+  /** the address it came from */
+  url: string;
 }
 
 /** A read the flow could not do itself: the caller reads it from the page. */
@@ -40,6 +59,8 @@ export interface RunResult<T = any> {
   meta: Meta;
   /** with `deferReads`: the reads left to the caller; `output` lacks them */
   needsRead?: NeedsRead[];
+  /** the files the flow's download steps saved, in order (absent when none) */
+  downloads?: DownloadedFile[];
 }
 
 class StepFail extends Error { constructor(public why: string) { super(why); } }
@@ -67,13 +88,35 @@ export async function runFlow<T>(gw: Ghostwright, name: string, params: Record<s
   const knownHosts = new Set<string>([...((recipe.meta?.hosts as string[] | undefined) || []), ...recipe.steps.flatMap(x => stepHosts(x, "")), ...(recipe.start_url ? hostsOf(recipe.start_url) : [])]);
   const reviewWhy = new Set<string>();
   const needsRead: NeedsRead[] = [];
+  const downloads: DownloadedFile[] = [];
+  const dlDir = resolve(o.downloadDir ?? join(gw.store.dir, "downloads", name));
 
   for (let i = 0; i < steps.length; i++) {
     const s = steps[i];
     const t0 = Date.now();
+    // a step that downloads: it, and the download, must be done within downloadTimeoutMs of its start; the file is saved when the step is done
+    const dlMs = o.downloadTimeoutMs ?? 60000;
+    // shortcut: a download must start within 5 s of its step, when to upgrade: a page whose download starts later
+    const collect = async () => {
+      let got = gw.downloadsSince(t0);
+      const wait = Math.min(60000, Math.max(5000, 2 * (s.download_after_ms ?? 0)));
+      for (const until = Date.now() + wait; !got.length && Date.now() < until;) { await new Promise(r => setTimeout(r, 100)); got = gw.downloadsSince(t0); }
+      if (!got.length) throw new FlowError("site_changed", `step ${s.id} (${s.goal || s.kind}) started no download, as it did when the flow was recorded`, s.id);
+      for (const d of got) downloads.push(await saveDownload(d, dlDir, Math.max(1, dlMs - (Date.now() - t0 - (s.download_after_ms ?? 0))), s, dlMs));
+    };
+    const bounded = async <T,>(p: Promise<T>): Promise<T> => {
+      if (!s.download) return p;
+      let timer: NodeJS.Timeout | undefined;
+      const late = new Promise<never>((_, rej) => { timer = setTimeout(() => rej(new FlowError("download_failed", `step ${s.id} (${s.goal || s.kind}): the download did not finish in ${Math.round(dlMs / 1000)} s; nothing was saved`, s.id)), dlMs); });
+      try { return await Promise.race([p, late]); } catch (e) {
+        if (e instanceof FlowError && e.code === "download_failed") { p.catch(() => undefined); await gw.session.stopLoading(); for (const d of gw.downloadsSince(t0)) await d.cancel().catch(() => undefined); }
+        throw e;
+      } finally { clearTimeout(timer); }
+    };
     try {
-      const rep = await runStep(gw, s, sparams, saved, output, steps.slice(0, i + 1).some(usesParams), o.deferReads ? needsRead : undefined, (recipe.meta?.read_settle as Record<string, { first: number; gap: number }> | undefined)?.[s.id]);
+      const rep = await bounded(runStep(gw, s, sparams, saved, output, steps.slice(0, i + 1).some(usesParams), o.deferReads ? needsRead : undefined, (recipe.meta?.read_settle as Record<string, { first: number; gap: number }> | undefined)?.[s.id]));
       reports.push({ id: s.id, kind: s.kind, ms: Date.now() - t0, ...rep });
+      if (s.download && !rep.skipped) await collect();
       gw.tracer.write("step", { step: s.id, kind: s.kind, status: "ok", layer: rep.layer, by: rep.by, ms: Date.now() - t0 });
     } catch (e) {
       const why = e instanceof StepFail ? e.why : (e as Error).message;
@@ -82,11 +125,11 @@ export async function runFlow<T>(gw: Ghostwright, name: string, params: Record<s
       if (e instanceof FlowError || e instanceof SecretOriginError || e instanceof SecretNotAllowedError || (e instanceof GhostwrightError && e.code.startsWith("secret_"))) throw e;
       if (s.optional) { reports.push({ id: s.id, kind: s.kind, layer: "replay", ms: Date.now() - t0, skipped: true }); continue; }
       if (!allowRepair || repaired.length >= maxRepairs) {
-        throw new FlowError("site_changed", `step ${s.id} (${s.goal || s.kind}) failed: ${why}${gw.hasModel ? "" : " (no model to repair it)"}`, s.id);
+        throw new FlowError("site_changed", `step ${s.id} (${s.goal || s.kind}) failed: ${why}${hardwired(s, why)}${gw.hasModel ? "" : " (no model to repair it)"}`, s.id);
       }
       const fresh = await repairStep(gw, recipe, steps, i, why, sparams, saved, output);
       gw.emit({ type: "repair", flow: name, step: s.id, ok: !!fresh });
-      if (!fresh) throw new FlowError("site_changed", `step ${s.id} (${s.goal || s.kind}) failed and could not be repaired: ${why}`, s.id);
+      if (!fresh) throw new FlowError("site_changed", `step ${s.id} (${s.goal || s.kind}) failed and could not be repaired: ${why}${hardwired(s, why)}`, s.id);
       if (fresh instanceof NeedsReview) {
         const draftSteps = [...steps];
         draftSteps.splice(i, 1, ...fresh.steps);
@@ -117,6 +160,7 @@ export async function runFlow<T>(gw: Ghostwright, name: string, params: Record<s
       i = at + fresh.length - 1;
       repaired.push(s.id, ...gone);
       reports.push({ id: s.id, kind: s.kind, layer: "repair", ms: Date.now() - t0, repaired: true });
+      if (s.download) await collect();
     }
   }
 
@@ -125,7 +169,7 @@ export async function runFlow<T>(gw: Ghostwright, name: string, params: Record<s
   // reads left to the caller: the output is partial, and nothing is repaired or promoted
   if (needsRead.length) {
     gw.tracer.write("run", { flow: name, status: "needs_read", steps: reports.length });
-    return { output: out as T, version: recipe.version, repaired, steps: reports, meta: gw.end(b), needsRead };
+    return { output: out as T, version: recipe.version, repaired, steps: reports, meta: gw.end(b), needsRead, ...(downloads.length ? { downloads } : {}) };
   }
   const err = validate(recipe.output, out);
   const failedAssert = (recipe.assertions || []).find(a => {
@@ -155,7 +199,55 @@ export async function runFlow<T>(gw: Ghostwright, name: string, params: Record<s
     }
   }
   gw.tracer.write("run", { flow: name, status: "ok", steps: reports.length, repaired });
-  return { output: out as T, version: promoted ?? recipe.version, promoted, ...(draft ? { draft } : {}), repaired, steps: reports, meta: gw.end(b) };
+  return { output: out as T, version: promoted ?? recipe.version, promoted, ...(draft ? { draft } : {}), repaired, steps: reports, meta: gw.end(b), ...(downloads.length ? { downloads } : {}) };
+}
+
+/**
+ * Waits for a download to finish and saves it in `dir` under its own name, made safe. A download that
+ * fails, or is not done in `ms`, fails the step.
+ * shortcut: only measured with local(), when to upgrade: cdp() and Phantom browsers.
+ */
+async function saveDownload(d: Download, dir: string, ms: number, s: Step, limitMs = ms): Promise<DownloadedFile> {
+  const url = d.url();
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<"late">(r => { timer = setTimeout(() => r("late"), ms); });
+  try {
+    const r = await Promise.race([d.failure(), late]);
+    if (r === "late") { await d.cancel().catch(() => undefined); throw new FlowError("download_failed", `step ${s.id} (${s.goal || s.kind}): the download from ${url} did not finish in ${Math.round(limitMs / 1000)} s; nothing was saved`, s.id); }
+    if (r) throw new FlowError("download_failed", `step ${s.id} (${s.goal || s.kind}): the download from ${url} failed: ${r}`, s.id);
+  } finally { clearTimeout(timer); }
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  // a name from the server is never a path: no folders, nothing hidden, never over a file already there
+  const clean = (d.suggestedFilename() || "").replace(/[\\/\0\r\n]/g, "_").replace(/^\.+/, "_").trim();
+  // a long name is cut in the middle: its extension stays
+  const ext = /\.[A-Za-z0-9]{1,16}$/.exec(clean)?.[0] ?? "";
+  const safe = (clean.length > 200 ? clean.slice(0, 200 - ext.length) + ext : clean) || "download";
+  const dot = safe.lastIndexOf(".") > 0 ? safe.lastIndexOf(".") : safe.length;
+  let name = safe;
+  for (let n = 1; existsSync(join(dir, name)); n++) name = `${safe.slice(0, dot)}-${n}${safe.slice(dot)}`;
+  const path = join(dir, name);
+  if (basename(path) !== name || !path.startsWith(dir + sep)) throw new FlowError("download_failed", `step ${s.id}: the download's name ${JSON.stringify(name)} would leave the downloads folder; nothing was saved`, s.id);
+  await d.saveAs(path);
+  return { path, name, size: statSync(path).size, url };
+}
+
+/** What an upload may be: at most this many bytes. shortcut: a fixed 50 MB, when to upgrade: a flow that uploads bigger files. */
+export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+
+/**
+ * The real path of a file to upload, or an error saying why not: it must exist, be a readable file of at most
+ * MAX_UPLOAD_BYTES, and (unless `allowOutside`) lie inside the working folder (symbolic links are followed first).
+ */
+export function checkUploadPath(p: string, allowOutside = false): string {
+  let real: string;
+  try { real = realpathSync(resolve(p)); } catch { throw new Error(`the file ${JSON.stringify(p)} does not exist`); }
+  const root = realpathSync(process.cwd());
+  if (!allowOutside && real !== root && !real.startsWith(root + sep)) throw new Error(`the file ${JSON.stringify(p)} is outside the working folder ${root}: move it there, or allow it with allowUploadOutsideCwd (--allow-upload-outside-cwd)`);
+  const st = statSync(real);
+  if (!st.isFile()) throw new Error(`${JSON.stringify(p)} is not a file`);
+  try { accessSync(real, constants.R_OK); } catch { throw new Error(`the file ${JSON.stringify(p)} is not readable`); }
+  if (st.size > MAX_UPLOAD_BYTES) throw new Error(`the file ${JSON.stringify(p)} is ${st.size} bytes; the limit is ${MAX_UPLOAD_BYTES} (50 MB)`);
+  return real;
 }
 
 const TOKEN_TEST = /\{\{\s*(secret|totp)\s*:/;
@@ -190,26 +282,58 @@ export function stepSecrets(gw: Ghostwright, s: string): string[] {
  * secrets comes back as `secretText`, resolved for the field's own document.
  */
 function fillText(gw: Ghostwright, s: string, params: Record<string, unknown>): { text?: string; secretText?: NonNullable<Action["secretText"]>; shown?: string } {
-  // params first, so a secret's value is never read as a placeholder
-  const withParams = render(s, params);
-  const tokens = [...withParams.matchAll(TOKEN)];
-  if (!tokens.length) return { text: withParams };
+  // the text between secret tokens gets its params and read values; they are plain text, never searched for tokens
+  const parts: { lit: string; tok?: RegExpMatchArray }[] = [];
+  let last = 0;
+  for (const m of s.matchAll(TOKEN)) { parts.push({ lit: render(s.slice(last, m.index), params), tok: m }); last = m.index! + m[0].length; }
+  const tail = render(s.slice(last), params);
+  if (!parts.length) return { text: tail };
   const names: string[] = [];
-  for (const m of tokens) {
-    const local = gw.secrets.nameOfToken(m[1], m[2], m[3]);
-    if (!local) throw new FlowError("secret_missing", `the flow types secret ${m[0].replace(/\s/g, "")}, which is not in this Ghostwright's secrets: add it to secrets (env(), secret() or browsaSecret() with that name)`);
+  for (const { tok: m } of parts) {
+    const local = gw.secrets.nameOfToken(m![1], m![2], m![3]);
+    if (!local) throw new FlowError("secret_missing", `the flow types secret ${m![0].replace(/\s/g, "")}, which is not in this Ghostwright's secrets: add it to secrets (env(), secret() or browsaSecret() with that name)`);
     names.push(local);
   }
   const resolve = async (url: string) => {
-    let value = "", last = 0;
-    for (const m of withParams.matchAll(TOKEN)) {
-      value += withParams.slice(last, m.index) + (await gw.secrets.valueFor(gw.secrets.nameOfToken(m[1], m[2], m[3])!, url));
-      last = m.index! + m[0].length;
-    }
-    return value + withParams.slice(last);
+    let value = "";
+    for (const { lit, tok: m } of parts) value += lit + (await gw.secrets.valueFor(gw.secrets.nameOfToken(m![1], m![2], m![3])!, url));
+    return value + tail;
   };
-  return { secretText: { resolve, names }, shown: JSON.stringify(shownTokens(withParams)) };
+  return { secretText: { resolve, names }, shown: JSON.stringify(parts.map(p => p.lit + shownTokens(p.tok![0])).join("") + tail) };
 }
+
+/**
+ * An address with its params and read values filled in. A value a read returned goes into the address as one
+ * path segment or query value (percent-encoded), so it cannot add segments, parameters or a fragment; the one
+ * exception is a placeholder that is the whole address (a read that returned an address).
+ */
+export function renderUrl(u: string, params: Record<string, unknown>, gw?: Ghostwright): string {
+  const whole = /^\s*\{\{\s*(saved\.[A-Za-z0-9_.]+)\s*\}\}\s*$/.exec(u);
+  if (whole && gw && whole[1] in params) return wholeLink(String(params[whole[1]]), gw.session.currentURL, params["~origin." + whole[1].split(".")[1]] as string | undefined, gw.session.allowedOrigins);
+  return render(u.replace(/\{\{\s*(saved\.[A-Za-z0-9_.]+)\s*\}\}/g, (m, k: string) => (k in params ? encodeURIComponent(String(params[k])) : m)), params);
+}
+
+/**
+ * A reference that is the whole address: the value is the address (a path or a relative address is resolved
+ * against the current page). It must stay on the origin it was read from, or be allowed by the allow-list.
+ */
+export function wholeLink(value: string, base: string, readOrigin: string | undefined, allowed: string[] | null): string {
+  let u: URL;
+  try { u = new URL(value.trim(), base); } catch { throw new StepFail(`the value ${JSON.stringify(value.slice(0, 80))} is not an address`); }
+  if (u.protocol !== "http:" && u.protocol !== "https:") throw new StepFail(`the value ${JSON.stringify(value.slice(0, 80))} is not an http(s) address`);
+  if (u.origin !== readOrigin && !(allowed && originAllowed(allowed, u.href))) throw new FlowError("blocked", `${u.host} was refused: the address is on another host than the page it was read from${readOrigin ? ` (${new URL(readOrigin).host})` : ""} and the allow-list does not list it`);
+  return u.href;
+}
+
+/** a click or option recorded with an identifier (INV-100) that is no longer on the page: say it was hardwired, and how to record it again */
+function hardwired(s: Step, why: string): string {
+  const t = identifiers(s);
+  if (!t.length || !/not found|no element matches/i.test(why)) return "";
+  return `; this step was recorded with the exact value ${t.map(x => JSON.stringify(x)).join(", ")}, so it only finds that one: record it again, read() the value first, then click using %saved.sN.path% (or pass it as an input)`;
+}
+
+/** @internal the origin of an address ("" when it has none) */
+export function originOfUrl(u: string): string { try { return new URL(u).origin; } catch { return ""; } }
 
 /** {{secret:NAME:password}} -> %NAME:password%, for echoes. */
 export function shownTokens(s: string): string {
@@ -218,7 +342,10 @@ export function shownTokens(s: string): string {
 
 async function runStep(gw: Ghostwright, s: Step, params: Record<string, unknown>, saved: Record<string, unknown>, output: Record<string, unknown>, loose = false, defer?: NeedsRead[], settle?: { first: number; gap: number }): Promise<Omit<StepReport, "id" | "kind" | "ms">> {
   const act = async (a: Action) => {
-    const r = await gw.session.act(a);
+    const t0 = Date.now();
+    const r = a.action === "upload" ? await gw.upload(a) : await gw.session.act(a);
+    // a download a script starts a moment after the click is the step's effect
+    if (s.download) await gw.lateDownload(r, a, t0, 3000);
     // a safety guard said no: the run stops there, it is not repaired another way
     if (r.guard) throw new FlowError("blocked", `step ${s.id} (${s.goal || s.kind}) was refused: ${r.reason}`, s.id);
     if (r.status === "challenge") await gw.handleChallenge(r.challenge?.kind || "unknown");
@@ -249,6 +376,12 @@ async function runStep(gw: Ghostwright, s: Step, params: Record<string, unknown>
     }
     return r;
   };
+  // a value an earlier read returned: it must have returned it in this run
+  for (const m of JSON.stringify(s).matchAll(/\{\{\s*saved\.([a-z][a-z0-9_]*)\.([\w.]+)\s*\}\}/g)) {
+    if (`saved.${m[1]}.${m[2]}` in params) continue;
+    const why = defer?.some(d => d.step === m[1]) ? "that read did not compile and needs you (needs_read), so its value is not there" : "it returned nothing for it in this run";
+    throw new FlowError("read_missing", `step ${s.id} (${s.goal || s.kind}) uses "${m[2]}", the value step ${m[1]} reads, but ${why}`, s.id);
+  }
   const find = async (target = s.target) => {
     if (!target) throw new StepFail("the step has no target");
     const tpl = templated(target);
@@ -282,7 +415,7 @@ async function runStep(gw: Ghostwright, s: Step, params: Record<string, unknown>
   };
   switch (s.kind) {
     case "navigate": {
-      const url = render(s.url!, params);
+      const url = renderUrl(s.url!, params, gw);
       const r = await gw.session.act({ action: "navigate", url });
       if (r.guard) throw new FlowError("blocked", `step ${s.id} (navigate) was refused: ${r.reason}`, s.id);
       if (r.status === "challenge") await gw.handleChallenge(r.challenge?.kind || "unknown");
@@ -299,6 +432,14 @@ async function runStep(gw: Ghostwright, s: Step, params: Record<string, unknown>
       return { layer: "replay", by: hit.by };
     }
     case "type": {
+      if (s.upload) {
+        // the file is an input of the flow: its path is a param, checked now
+        let path: string;
+        try { path = checkUploadPath(render(s.text || "", params), gw.allowUploadOutsideCwd); } catch (e) { throw new FlowError("upload_refused", `step ${s.id} (${s.goal || s.kind}): ${(e as Error).message}; nothing was uploaded`, s.id); }
+        const hit = await find();
+        await act({ action: "upload", id: hit.id, files: [path] });
+        return { layer: "replay", by: hit.by };
+      }
       const hit = await find();
       const t = fillText(gw, s.text || "", params);
       // a secret goes only into the field its label or selector names, never one found by position
@@ -358,7 +499,7 @@ async function runStep(gw: Ghostwright, s: Step, params: Record<string, unknown>
     }
     case "fetch": {
       if (s.mutation) throw new StepFail("mutations are not replayed by fetch");
-      const url = render(s.url!, params);
+      const url = renderUrl(s.url!, params, gw);
       const r = await gw.session.evalMain(`fetch(${JSON.stringify(url)}, {method: ${JSON.stringify(s.method || "GET")}, credentials: "include", headers: ${JSON.stringify(s.headers || {})}}).then(r => r.text().then(t => JSON.stringify({status: r.status, text: t.slice(0, 5000000)}))).catch(e => JSON.stringify({error: String(e)}))`);
       const j = JSON.parse(r);
       if (j.error || j.status >= 400) throw new StepFail(`fetch failed: ${j.error || "HTTP " + j.status}`);
@@ -413,6 +554,14 @@ async function runStep(gw: Ghostwright, s: Step, params: Record<string, unknown>
         for (const k of Object.keys(how.fields)) if (rows.every(r => (r as any)?.[k] == null)) throw new StepFail(`field "${k}" was not found`);
       }
       place(output, value, how.into);
+      // a later step may use what this read returned
+      if (s.save_as) {
+        const placed: Record<string, unknown> = {};
+        place(placed, value, how.into);
+        saved[s.save_as] = placed;
+        Object.assign(params, readLeaves(s.save_as, placed));
+        params["~origin." + s.save_as] = originOfUrl(gw.session.currentURL);
+      }
       if (s.output_schema) {
         const e = validate(s.output_schema, coerce(s.output_schema, how.into ? { [how.into]: value } : value));
         if (e) throw new StepFail("the extracted data no longer fits: " + e);
@@ -480,7 +629,7 @@ export function patience(s: Step): number {
   return s.after_ms == null ? 3000 : Math.min(15000, Math.max(1500, Math.round(s.after_ms * 1.5)));
 }
 
-const PARAM = /\{\{\s*(?:json:)?[A-Za-z_][A-Za-z0-9_]*\s*\}\}/;
+const PARAM = /\{\{\s*(?:json:)?[A-Za-z_][A-Za-z0-9_.]*\s*\}\}/;
 
 /** Does a step put a param into the page (an address, typed text, a locator)? */
 function usesParams(s: Step): boolean {
@@ -501,7 +650,7 @@ function renderTarget(t: Target, params: Record<string, unknown>): Target {
   return Object.fromEntries(Object.entries(t).map(([k, v]) => [k, render(String(v), params)])) as Target;
 }
 
-function place(output: Record<string, unknown>, value: unknown, into?: string): void {
+export function place(output: Record<string, unknown>, value: unknown, into?: string): void {
   if (into) output[into] = value;
   else if (value && typeof value === "object" && !Array.isArray(value)) Object.assign(output, value);
   else output.value = value;
@@ -518,8 +667,16 @@ async function repairStep(gw: Ghostwright, recipe: Recipe, steps: Step[], i: num
       const { value } = await gw.modelExtract(goal, sch);
       const compiled = await compileExtract({ session: gw.session, id: s.id, goal, answer: value, schema: sch, captured: gw.session.captured, params });
       place(output, compiled ? compiled.value : value, undefined);
-      if (compiled) return compiled.steps;
-      return [{ id: s.id, kind: "extract", from: "page", how: { model: true }, schema_ref: "output", goal, output_schema: sch.json }];
+      const fresh: Step[] = compiled ? compiled.steps : [{ id: s.id, kind: "extract", from: "page", how: { model: true }, schema_ref: "output", goal, output_schema: sch.json }];
+      if (s.save_as) {
+        fresh[fresh.length - 1].save_as = s.save_as;
+        const placed: Record<string, unknown> = {};
+        place(placed, compiled ? compiled.value : value, fresh[fresh.length - 1].how?.into);
+        saved[s.save_as] = placed;
+        Object.assign(params, readLeaves(s.save_as, placed));
+        params["~origin." + s.save_as] = originOfUrl(gw.session.currentURL);
+      }
+      return fresh;
     }
     const vars: Record<string, string> = Object.fromEntries(Object.entries(params).map(([k, v]) => [k, String(v)]));
     const shown = gw.showVars(goal, vars);
@@ -533,6 +690,7 @@ async function repairStep(gw: Ghostwright, recipe: Recipe, steps: Step[], i: num
       if (s.effect?.kind === "navigate" && !ex.steps.some(x => x.effect?.kind === "navigate" || x.kind === "navigate")) return null;
       ex.steps[0].id = s.id;
     if (s.after_ms != null) ex.steps[0].after_ms = s.after_ms;
+      if (s.download) ex.steps[0].download = true;
       return ex.steps;
     }
     const view = await gw.view("page", 6000, false, 0, true);
@@ -551,6 +709,7 @@ async function repairStep(gw: Ghostwright, recipe: Recipe, steps: Step[], i: num
     if (!ex.ok || !ex.steps.length) return null;
     ex.steps[0].id = s.id;
     if (s.after_ms != null) ex.steps[0].after_ms = s.after_ms;
+    if (s.download) ex.steps[0].download = true;
     return ex.steps;
   } catch (e) {
     gw.tracer.write("repair", { step: s.id, status: "failed", reason: (e as Error).message });

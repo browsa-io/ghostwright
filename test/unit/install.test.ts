@@ -12,6 +12,12 @@ const ARGS = ["-y", "ghostwright", "mcp", "--store", ".ghostwright"];
 const cli = fileURLToPath(new URL("../../src/cli.ts", import.meta.url));
 
 describe("mcp install", () => {
+  it("carries --downloads and --allow-upload-outside-cwd into the entry", () => {
+    const cwd = tmp(), home = tmp();
+    expect(install({ cwd, home, client: "claude-code", downloads: "files", uploadOutside: true }).code).toBe(0);
+    expect(JSON.parse(rd(cwd, ".mcp.json")).mcpServers.ghostwright.args).toEqual([...ARGS, "--downloads", "files", "--allow-upload-outside-cwd"]);
+  });
+
   it("fresh folder: writes each client's file in its own shape", () => {
     const cwd = tmp(), home = tmp();
     const r = install({ cwd, home, client: "claude-code" });

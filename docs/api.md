@@ -30,6 +30,7 @@ A flow being recorded. Each call is the same as on Ghostwright and is saved as a
 | `act(instruction: string, o?: { variables?: Record<string, unknown>; }): Promise<ActOutcome>` | Does one thing, described in plain words, and records it as a step when it worked. |
 | `extract<T = any>(instruction: string, schema: unknown, o?: { budget?: number; waitMs?: number; }): Promise<ExtractOutcome<T>>` | Reads data into a schema and records how; `meta.layer` says whether replays will need a model for it. |
 | `observe(request: string): Promise<Candidate[]>` | Finds elements that match a request (not recorded). |
+| `do(a: Action, o?: { download?: boolean; literal?: boolean; }): Promise<ActOutcome>` | Runs an action you spell out (no model), e.g. { action: "upload", id, files: ["%file%"] } with `file` a param holding a path; recorded as a step when it worked. |
 | `agent(task: string, o?: AgentOptions): Promise<AgentOutcome>` | Runs a multi-step task; every action of the run is recorded as a step. |
 | `steps: Step[]` | The steps so far (scrubbed). |
 | `save(o?: { repair?: 'auto' \| 'review' \| 'off'; maxRepairs?: number; }): Promise<Recipe>` | Writes the recipe to the store and stops recording. Saving again makes a new version. |
@@ -54,7 +55,7 @@ A flow being recorded. Each call is the same as on Ghostwright and is saved as a
 | `waitForReady(o?: { timeoutMs?: number; }): Promise<{ ready: boolean; ms: number; reason?: string; }>` | Waits until the page can be read: requests and layout quiet, content shown. |
 | `tabs(): Promise<{ url: string; title: string; current: boolean; }[]>` | The open tabs with their real titles (the first is the tab Ghostwright works in). |
 | `act(instruction: string, o?: { variables?: Record<string, unknown>; }): Promise<ActOutcome>` | Does one thing on the page, described in plain words. %name% in the instruction refers to variables or secrets; the model sees only the name. |
-| `do(a: Action, o?: { record?: boolean; }): Promise<ActOutcome>` | Runs an action you spell out yourself (no model), e.g. { action: "click", role: "button", name: "Save" }. A flow does not record it, except with `record: true` (the MCP server): then an action that worked is a step, by element id. |
+| `do(a: Action, o?: { record?: boolean; download?: boolean; literal?: boolean; }): Promise<ActOutcome>` | Runs an action you spell out yourself (no model), e.g. { action: "click", role: "button", name: "Save" }. A flow does not record it, except with `record: true` (the MCP server): then an action that worked is a step, by element id. |
 | `observe(): Promise<{ view: string; elements: { id: number; role: string; name: string; state?: Record<string, string>; }[]; }>` | With no request: the page view (no model). With one: matching elements, best first, with locators. |
 | `observe(request: string): Promise<Candidate[]>` | With no request: the page view (no model). With one: matching elements, best first, with locators. |
 | `extract<T = any>(instruction: string, schema: unknown, o?: ExtractOptions): Promise<ExtractOutcome<T>>` | Reads data off the page into a schema (zod or JSON Schema). In a flow, it is compiled for replay when possible. |
@@ -90,6 +91,7 @@ A flow being recorded. Each call is the same as on Ghostwright and is saved as a
 | `secretPosted: ((url: string, body: string, names: string[]) => boolean) \| null` | set by Ghostwright: would this request body carry a typed secret to an origin it is not allowed on? |
 | `installRouter(): Promise<void>` | One request router for the context (all frames and popups), installed for allowedOrigins or once a secret was typed. It aborts page loads to refused addresses, and GET page loads whose address carries a typed secret. It never throws: whatever goes wrong, the request is aborted. |
 | `follow(page: Page, o?: SessionOptions): Promise<PageSession>` | A session for another tab of the same browser that keeps this one's rules and state: allowed origins, the purchase guard, the secrets typed so far, the request router. |
+| `stopLoading(): Promise<void>` | Stops what the page is loading (a navigation that is still waiting for its download). |
 | `close(): Promise<void>` |  |
 | `currentURL: string` |  |
 | `urlOf(id: number): string` | The URL of the document element `id` lives in (a frame's own URL for frame content). |
@@ -245,7 +247,7 @@ The next model call would pass maxCostUsd.
 
 ### FlowError
 
-A flow replay failed. `code`: site_changed, invalid_output, blocked (a safety guard refused a step), needs_review (a repair waits as a draft), params_invalid, not_found.
+A flow replay failed. `code`: site_changed, invalid_output, blocked (a safety guard refused a step), needs_review (a repair waits as a draft), params_invalid, not_found, read_missing (a step uses a value an earlier read did not return), upload_refused (the file is missing, too big, unreadable or outside the working folder), download_failed (a download failed or did not finish in time).
 
 *error class*
 
@@ -513,6 +515,19 @@ A secret was about to be typed on an origin it is not allowed on. Nothing was ty
 | `headers?: Record<string, string> \| undefined` |  |
 | `price?: Price \| undefined` |  |
 
+### DownloadedFile
+
+A file a step downloaded in a run.
+
+*interface*
+
+| Member | What it is |
+|---|---|
+| `path: string` | where it was saved (absolute) |
+| `name: string` | the file's name there (made safe: no folders, no leading dot; a name already taken gets -1, -2 ...) |
+| `size: number` | bytes |
+| `url: string` | the address it came from |
+
 ### Effect
 
 What a step did when it was recorded; checked again on replay.
@@ -564,6 +579,7 @@ What a step did when it was recorded; checked again on replay.
 | Member | What it is |
 |---|---|
 | `data: T` |  |
+| `refs?: string[] \| undefined` | in a flow: the placeholders (`%saved.s3.order%`) that stand for the values this read returned, for later `act` / `do` text and `goto` addresses (at most 50) |
 | `meta: Meta & { layer: 'model' \| 'fetch' \| 'page_json' \| 'css'; }` |  |
 
 ### GenerateCallback
@@ -598,6 +614,8 @@ type GhostwrightEvent = | { type: "model-call"; kind: string; model: string; inp
 | `modelTimeoutMs?: number \| undefined` | the longest one model call may take (default 60000 ms) |
 | `allowPurchases?: boolean \| undefined` | allow clicks and submits that place an order, pay, subscribe or start a paid trial (default false) |
 | `allowedOrigins?: string[] \| undefined` | origins the page may go to ("example.com", "*.example.com", "https://app.example.com"); others are refused |
+| `downloadTimeoutMs?: number \| undefined` | how long a recording `do(..., { download: true })` waits for the download to begin and finish (default 60000 ms) |
+| `allowUploadOutsideCwd?: boolean \| undefined` | let flows upload files from outside the working folder (default false: such a path is refused, when recording and when replaying) |
 | `allowFileUrls?: boolean \| undefined` | let pages open file: addresses (off: only http, https and about:blank are ever opened) |
 | `modelApiKey?: string \| undefined` | the model provider's key (default: the provider's usual environment variable) |
 | `price?: Price \| undefined` | US$ per million tokens, for models without a known price |
@@ -773,6 +791,8 @@ US dollars per million tokens.
 | `repair?: boolean \| undefined` | repair broken steps with the model (default: the recipe's repair mode, "auto") |
 | `maxRepairs?: number \| undefined` | at most this many repaired steps in one run (default: recipe repair.max_steps, else every step: a redesign may break them all) |
 | `deferReads?: boolean \| undefined` | A read that did not compile needs a model. With none, do not fail: run on and list it in `needsRead` for the caller to read (the MCP server, where the calling agent is the model). |
+| `downloadDir?: string \| undefined` | where steps that download save their files (default: <store>/downloads/<flow>/) |
+| `downloadTimeoutMs?: number \| undefined` | the longest to wait for a download to finish once its step has run (default 60000 ms); a slower one fails the step |
 
 ### RunResult
 
@@ -788,6 +808,7 @@ US dollars per million tokens.
 | `steps: StepReport[]` |  |
 | `meta: Meta` |  |
 | `needsRead?: NeedsRead[] \| undefined` | with `deferReads`: the reads left to the caller; `output` lacks them |
+| `downloads?: DownloadedFile[] \| undefined` | the files the flow's download steps saved, in order (absent when none) |
 
 ### SecretOptions
 
@@ -847,8 +868,11 @@ US dollars per million tokens.
 | `state?: 'checked' \| 'unchecked' \| undefined` | Ghostwright: check / uncheck / hover on top of click / wait |
 | `hover?: boolean \| undefined` |  |
 | `dialog?: 'accept' \| 'dismiss' \| undefined` | Ghostwright: this step's action opens a JavaScript dialog (alert, confirm), answered this way |
+| `upload?: true \| undefined` | Ghostwright: a `type` step that puts the file at `text` (a {{param}} path) into a file input |
+| `download?: true \| undefined` | Ghostwright: this step's action starts a download: a replay waits for it to finish and saves it |
 | `dialog_text?: string \| undefined` | Ghostwright: the text typed into a prompt() when accepted ({{param}}, or a secret token) |
 | `after_ms?: number \| undefined` | Ghostwright: how long after the step before it this step was done when recorded (ms); a replay waits about that long for its element before it gives up |
+| `download_after_ms?: number \| undefined` | a step that downloads: how long after the step the download began (ms); a replay waits for the start twice that, at least 5 s |
 | `output_schema?: JSONSchema \| undefined` | Ghostwright: the output schema of this extract |
 
 ### StepReport

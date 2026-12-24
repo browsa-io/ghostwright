@@ -33,7 +33,7 @@ try {
   writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "consumer", version: "1.0.0", private: true }));
   const inst = sh(npm, ["install", "--no-audit", "--no-fund", "--loglevel=error", tarball, "zod@^4", "typescript@^5.9", "@types/node@^22"], dir);
   check("npm install of the tarball in an empty folder", inst.status === 0, inst.stderr);
-  const files = execFileSync("tar", ["-tzf", tarball], { encoding: "utf8" });
+  const files = execFileSync("tar", ["-tzf", tarball], { encoding: "utf8" }).replace(/\r/g, ""); // Windows tar ends lines with \r\n
   for (const f of ["package/dist/index.js", "package/dist/index.cjs", "package/dist/index.d.ts", "package/dist/index.d.cts", "package/dist/cli.js", "package/dist/engine/pageview.js", "package/examples/quickstart.mjs", "package/docs/api.md", "package/schema/recipe-v1.json", "package/README.md", "package/LICENSE", "package/CHANGELOG.md"]) check(`ships ${f.slice(8)}`, files.includes(f + "\n"));
   check("ships no tests, sources or bench", !/package\/(test|src|bench)\//.test(files));
 

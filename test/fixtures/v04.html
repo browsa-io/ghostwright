@@ -1,0 +1,34 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Invoices</title></head>
+<body>
+<h1>Invoices</h1>
+__LATEST__
+<table id="inv">
+  <thead><tr><th>Invoice</th><th>Customer</th></tr></thead>
+  <tbody>
+    <tr><td>__INVOICE__</td><td>Ada</td></tr>
+    <tr><td>A-2001</td><td>Bo</td></tr>
+    <tr><td>A-2002</td><td>Cy</td></tr>
+  </tbody>
+</table>
+<label>Filter invoices <input type="text" id="filter" oninput="document.getElementById('shown').textContent = 'FILTER ' + this.value"></label>
+<div id="shown" role="status"></div>
+<label>Pick tier <select id="tier" onchange="document.getElementById('picked').textContent = 'TIER ' + this.value"><option>$12</option><option>$45</option><option>$99</option></select></label>
+<div id="picked" role="status"></div>
+<form onsubmit="send(event)">
+  <label>__RECEIPT__ <input type="file" id="__RID__" __EAT__></label>
+  <button type="submit">Send receipt</button>
+</form>
+<div id="sent" role="status"></div>
+<p><a href="__LINK__">Download invoice</a></p>
+<script>
+function send(e) {
+  e.preventDefault();
+  const f = document.querySelector('input[type=file]').files[0];
+  const out = document.getElementById('sent');
+  if (!f) { out.textContent = 'NO FILE'; return; }
+  const fd = new FormData(); fd.append('doc', f);
+  fetch('/upload', { method: 'POST', body: fd }).then(r => r.text()).then(t => { out.textContent = t; });
+}
+</script>
+</body></html>

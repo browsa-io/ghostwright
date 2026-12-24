@@ -77,6 +77,20 @@ describe("Browsa cloud", () => {
     expect(api.recipes.has("rcp-1")).toBe(false);
   });
 
+  it("refuses to push a flow that uploads, downloads or uses a value an earlier read returned", async () => {
+    for (const [steps, what] of [
+      [[{ id: "s1", kind: "type", target: { role: "button", name: "File" }, upload: true, text: "{{doc}}" }], /uploads a file/],
+      [[{ id: "s1", kind: "click", target: { role: "link", name: "Get" }, download: true }], /downloads a file/],
+      [[{ id: "s1", kind: "extract", save_as: "s1", goal: "x" }, { id: "s2", kind: "type", target: { role: "textbox", name: "Q" }, text: "{{saved.s1.order}}" }], /earlier read/],
+    ] as const) {
+      const api = fakeApi();
+      const c = new BrowsaCloud(storeWith({ steps: steps as never }), opts(api));
+      await expect(c.push("titles")).rejects.toThrow(what);
+      await expect(c.push("titles")).rejects.toThrow(/locally only/);
+      expect(api.calls.length).toBe(0);
+    }
+  });
+
   it("sends secret tokens and names, never values", async () => {
     const api = fakeApi();
     process.env.GW_CLOUD_TEST_PW = "very-secret-pw-123";

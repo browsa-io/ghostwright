@@ -29,6 +29,47 @@ From a terminal: `npx ghostwright run books category=Poetry` (no model configure
 
 `params` names the values that change between runs. `%category%` in an instruction is shown to the model as a name; the value is filled in when the step runs. In the saved recipe the value becomes `{{category}}` wherever it appeared: typed text, an address, an element's name, the path a click went to. A step whose element is named by a param must match with this run's value: `{ category: "Nonexistent" }` fails, it never falls back to the item that was recorded.
 
+## A value read in one step, used in a later step
+
+A read's values can be used by the steps after it: read an invoice number from a table and type it into a filter, open its page, or choose the option that matches a price you read.
+
+```js
+const flow = await gw.flow("invoice");
+await flow.goto("https://app.example/invoices");
+const r = await flow.extract("the invoices table", Invoices);   // r.refs: ["%saved.s2.rows.0.invoice%", ...]
+await flow.do({ action: "type", id: 7, text: "%saved.s2.rows.0.invoice%" });
+await flow.goto("https://app.example/invoices/%saved.s2.rows.0.invoice%");
+await flow.save();
+```
+
+- **Placeholder:** `%saved.<step>.<path>%`, the same `%...%` form as `%param%`. `<step>` is the id of the read (`s2`), `<path>` is where the value is in what the read returned, dots and list positions included (`invoice`, `rows.0.invoice`). `extract()` lists the placeholders of its values in `refs` (at most 50); in the MCP server `read` does. The model of `act()` sees the value, never the placeholder.
+- **Recording:** a type step's text, a select step's option, an address opened (`goto`, or the address and path a click went to), and the locators of a step (so a click on a link named by the value) are saved as `{{saved.<step>.<path>}}` when you wrote the placeholder, or on their own when the whole typed text or option equals the value, or the value is a whole path segment or whole query value of the address (`45` is not found in `145`, `45.50` or `total 45`; the host is never touched). Inside longer text the value stays literal unless you wrote `%saved...%`. Each automatic reference is named in the `do`/`act` reply (which read, which value) and in the `save` warnings; `do(action, { literal: true })` (MCP `do` with `literal: true`) keeps the literal on that call. A param with the same value wins, and params in addresses follow the same whole-segment rule. Only values of two or more characters, strings and numbers; the first read's value wins when two reads returned the same text. The read step is saved with `save_as: "<step>"`.
+- **Replay:** the reference is filled in from what the read returned in this run. In an address the value is percent-encoded (`x/../admin?a#` stays one path segment) when it is one segment or one query value. When the reference is the whole address (`goto("%saved.s2.link%")`), the value is the address: a full address or a path starting with `/`, resolved against the current page; it must stay on the origin of the page it was read on, or be on a host the allow-list (`allowedOrigins`, `--allow-domain`) names, otherwise the step fails saying which host was refused (not repaired). In typed text it is plain text and is never expanded as a secret or param token. A click whose target is named by the value must match this run's value, as for a param.
+- **Warnings:** a clicked element name or a chosen option that carries an identifier-like token (3 or more characters with a digit: `INV-100`, `4521`) that came from no param and no reference is saved as that exact value; the `do` reply and the `save` warnings say so in one line per step, with what to do (discard the step's recording, `read()` the value, click using `%saved.sN.path%` or pass it as an input). Typed text is not flagged. On replay, a click or option that is not found and was recorded that way says so in the error. `literal: true` on `do` does not silence it. An action or address that failed while recording is listed in the `save` warnings too.
+- **Reading an address:** a read of an address compiles to a page read when the value is the text of one element (a path or a full address) or the `href` of a link (the full address, or the path the view shows); an address that is part of an element's text or put together from several does not compile, and a replay without a model has no value for it: the step that uses it fails with `read_missing` (over MCP the skill first returns `needs_read`).
+- **Failure:** when the read gave nothing in this run (the page changed so it returned no such value, it was optional and failed, or it did not compile and has no model) the step that uses it fails with `FlowError` `read_missing`, naming both steps ("step s5 ... uses "invoice", the value step s3 reads, but ..."). It is not repaired: nothing is typed.
+
+## Upload
+
+A file is an input of the flow: a param that holds a path. `flow.do({ action: "upload", id, files: ["%doc%"] })` (through the MCP server: `do` with `action: "upload"` and `path: "%doc%"`) puts that file in the page's file input (when the element is not a file input but a button that opens the file chooser, it is clicked and the chooser answered; one that opens no chooser fails) and saves a step `{ "kind": "type", "upload": true, "text": "{{doc}}", target }`. The flow never holds a path or file content: a literal path that is not a param is refused with the reason, nothing is uploaded.
+
+On every upload, when recording and on replay, the file must exist, be a readable regular file, be at most 50 MB, and lie inside the working folder (symbolic links are followed first). Another folder needs `allowUploadOutsideCwd: true` (`--allow-upload-outside-cwd` on the command line). A file that fails is `FlowError` `upload_refused` on replay, not repaired. After the upload the input is read back: a page that cleared it or took another file fails the step.
+
+## Download
+
+A step whose action starts a download (a click, or an address that downloads) is saved with `download: true`. On replay the step waits for the download to finish, saves it, and the run lists it:
+
+```js
+const run = await gw.run("invoice", { doc: "receipt.pdf" });
+run.downloads   // [{ path: "/abs/.ghostwright/downloads/invoice/invoice-B-2077.txt", name: "invoice-B-2077.txt", size: 15, url: "https://app.example/dl?no=B-2077" }]
+```
+
+- **Where:** `<store>/downloads/<flow>/` (`.ghostwright/downloads/<flow>/`), or `run(name, params, { downloadDir })` (`--downloads <dir>` on the command line and the MCP server).
+- **Name:** the server's file name, made safe: no folders, no leading dot, at most 200 characters (the extension is kept when a long name is cut); a name already in the folder gets `-1`, `-2`, never overwrites it.
+- **Which downloads:** every tab of the browser context is watched, so a download that opens in a new tab counts. A download that starts within 1.5 s after a click that moved the page nowhere (a script-made blob link, a delayed `location.href`, a fetch then a link click) is the step's too, and the step is saved with `download: true`; a download that begins later, before the next action or `save`, is claimed by the last click or address: that step is saved with `download: true` and `download_after_ms` (how long after the step it began), and a replay waits for the start twice that, at least 5 s, at most 60 s. A download that begins after the next action or `save` is not seen, so a page that starts the file much later leaves the step without it. To be sure, pass `download: true` to `do` (MCP `do` too): recording waits for the download to begin and finish (up to the `downloadTimeoutMs` of `Ghostwright.create`, default 60 s), fails the action if none comes, and saves the step with the measured delay; `save` right after is then safe. A download the page starts itself (a timer) before the next action is attributed to the last step, whatever that step was. While recording, a navigation whose download has a slow body no longer fails as a navigation error after 60 s.
+- **Failure:** a download that fails, or is not finished `downloadTimeoutMs` after its step started (default 60 s; for a click and for a navigation alike, a navigation still waiting is stopped), cancels and fails the run with `FlowError` `download_failed` and saves nothing; a step that started no download within 5 s (or twice `download_after_ms` when recorded later) fails as `site_changed`. Neither is repaired by a model.
+- The content is not checked: a download that finishes is saved whatever it holds.
+
 ## What a replay does for each step
 
 1. **Finds the element** with every locator the step recorded, together:
@@ -67,7 +108,7 @@ On replay a compiled reader reads the page as it is now, so the next run returns
 
 ## Results
 
-`run()` returns `{ output, version, steps, repaired, promoted?, draft?, meta }`. `meta.modelCalls` is 0 for a replay that needed no repair. `steps` says, per step, how it ran (`replay`, `fetch`, `page_json`, `css`, `model`, `repair`) and how the element was found (`by`).
+`run()` returns `{ output, version, steps, repaired, promoted?, draft?, downloads?, meta }`; `downloads` lists the files download steps saved (see above). `meta.modelCalls` is 0 for a replay that needed no repair. `steps` says, per step, how it ran (`replay`, `fetch`, `page_json`, `css`, `model`, `repair`) and how the element was found (`by`).
 
 Each recording and run writes `.ghostwright/traces/<flow>-<run>.jsonl`, one line per step, secrets scrubbed.
 

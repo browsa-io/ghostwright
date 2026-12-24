@@ -16,7 +16,7 @@ const CLIENTS: Record<string, Client> = {
 };
 const MARKERS: Record<string, string[]> = { "claude-code": [".mcp.json"] };
 
-export interface InstallOptions { cwd: string; home: string; client?: string; scope?: string; print?: boolean; store?: string; secrets?: string[]; domains?: string[]; replyMs?: string; headed?: boolean }
+export interface InstallOptions { cwd: string; home: string; client?: string; scope?: string; print?: boolean; store?: string; secrets?: string[]; domains?: string[]; replyMs?: string; headed?: boolean; downloads?: string; uploadOutside?: boolean }
 
 export function installArgs(o: InstallOptions): string[] {
   for (const s of o.secrets || []) parseSecret(s);
@@ -24,7 +24,8 @@ export function installArgs(o: InstallOptions): string[] {
   if (o.replyMs !== undefined && !/^\d+$/.test(o.replyMs)) throw new TypeError("--reply-ms needs a whole number of milliseconds, 100 or more");
   return ["-y", "ghostwright", "mcp", "--store", o.store || ".ghostwright",
     ...(o.secrets || []).flatMap(s => ["--secret", s]), ...(o.domains || []).flatMap(d => ["--allow-domain", d]),
-    ...(o.replyMs !== undefined ? ["--reply-ms", o.replyMs] : []), ...(o.headed ? ["--headed"] : [])];
+    ...(o.replyMs !== undefined ? ["--reply-ms", o.replyMs] : []), ...(o.headed ? ["--headed"] : []),
+    ...(o.downloads ? ["--downloads", o.downloads] : []), ...(o.uploadOutside ? ["--allow-upload-outside-cwd"] : [])];
 }
 
 const tomlBlock = (args: string[]) => `[mcp_servers.ghostwright]\ncommand = "npx"\nargs = [${args.map(a => JSON.stringify(a)).join(", ")}]\n`;

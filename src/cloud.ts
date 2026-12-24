@@ -136,6 +136,12 @@ export class BrowsaCloud {
    */
   static toBrowsa(r: Recipe, secrets?: Secrets): Recipe {
     const body = JSON.parse(JSON.stringify(r)) as Recipe;
+    // what only a local replay does: Browsa's replay would type the path as text, wait for no download, and does
+    // not resolve {{saved.<step>.<field>}} (it looks "saved" up as a saved fetch, and a page read with save_as is not placed in the output)
+    for (const s of body.steps) {
+      const local = s.upload ? "uploads a file" : s.download ? "downloads a file" : /\{\{\s*saved\./.test(JSON.stringify([s.url, s.text, s.value, s.target, s.effect, s.for])) ? "uses a value an earlier read returned" : "";
+      if (local) throw new GhostwrightError("local_only", `flow "${r.name}" step ${s.id} ${local}: Ghostwright replays that locally only; it was not pushed to Browsa`);
+    }
     for (const s of body.steps) {
       // locators only local replays read are left out
       for (const t of [s.target, s.for?.target]) if (t) delete (t as any).within;

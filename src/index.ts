@@ -5,7 +5,7 @@ export { browsaCaptcha, type CaptchaSolver, type CaptchaFound, type BrowsaCaptch
 export { PRICES, type ModelSpec, type ModelClient, type ModelRequest, type ModelReply, type GenerateCallback, type CompatibleModel, type Price } from "./model/index.js";
 export { GhostwrightError, ChallengeError, CostLimitError, SecretOriginError, NoModelError, ActionError, FlowError, ModelError } from "./errors.js";
 export type { Recipe, Step, Effect } from "./recipe.js";
-export type { RunOptions, RunResult, StepReport, NeedsRead } from "./replay.js";
+export type { RunOptions, RunResult, StepReport, NeedsRead, DownloadedFile } from "./replay.js";
 export type { Usage, CallRecord } from "./usage.js";
 export type { Action, Target } from "./engine/session.js";
 export type { View, Element } from "./engine/view.js";

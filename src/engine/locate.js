@@ -402,6 +402,8 @@
         if (!el) return null;
         if (!at) return textOf(el);
         if ((at === 'href' || at === 'src') && el[at]) return String(el[at]);
+        // the address as the view shows it: a path on this site, else the full address
+        if (at === 'href-path' && el.href) { const u = new URL(el.href); return u.origin === location.origin ? u.pathname + u.search + u.hash : u.href; }
         return el.getAttribute(at);
       };
       const roots = spec.css ? qa(document, spec.css).slice(0, spec.limit || 1000) : [document.body];
@@ -644,7 +646,7 @@
       for (const k of keys) {
         const v = first[k];
         if (v == null || typeof v === 'object') continue;
-        if (typeof v === 'string' && /^https?:\/\//.test(v)) { const a = linkHolder(v); if (a) cells[k] = { el: a, attr: 'href' }; continue; }
+        if (typeof v === 'string' && /^(https?:\/\/|\/[^\/])/.test(v)) { const a = linkHolder(v); if (a) { cells[k] = { el: a, attr: v[0] === '/' ? 'href-path' : 'href' }; continue; } } // an address: a link's href, else the text that shows it
         // a full value kept in an attribute (text on the page is often cut short)
         if (typeof v === 'string') {
           let found = null;
@@ -688,8 +690,8 @@
           const c0 = cells[k0];
           const v1 = items[1][k0];
           let el1 = null;
-          if (c0.attr && c0.attr !== 'href') el1 = qa(document, '[' + c0.attr + ']').find(e => holds(e.getAttribute(c0.attr), v1)) || null;
-          else if (c0.attr === 'href') el1 = linkHolder(v1, null);
+          if (c0.attr && !/^href/.test(c0.attr)) el1 = qa(document, '[' + c0.attr + ']').find(e => holds(e.getAttribute(c0.attr), v1)) || null;
+          else if (/^href/.test(c0.attr)) el1 = linkHolder(v1, null);
           else el1 = holders(v1)[0] || null;
           if (el1 && el1 !== c0.el) {
             let lca = c0.el.parentElement;

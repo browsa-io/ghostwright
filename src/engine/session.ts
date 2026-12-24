@@ -254,6 +254,7 @@ export class PageSession {
   private url = "";
   private mainFrameId = "";
   private net: NetTracker;
+  private answered = new Set<string>();
   private sameDocNavs: string[] = [];
   private newTabs: string[] = [];
   private blockedPopups: string[] = [];
@@ -473,6 +474,8 @@ export class PageSession {
     c.on("Network.requestWillBeSent", (p: any) => {
       this.net.onRequest(p.requestId, p.type, p.request.method, p.request.url, p.type === "Document" && p.frameId === this.mainFrameId, now());
     });
+    // headers seen for a request (a download's response gets no responseReceived until it ends)
+    c.on("Network.responseReceivedExtraInfo", (p: any) => { this.answered.add(p.requestId); });
     c.on("Network.responseReceived", (p: any) => {
       this.net.onResponse(p.requestId, p.response.status, p.type, p.response.mimeType);
       if (/json/i.test(p.response.mimeType || "") && (p.type === "XHR" || p.type === "Fetch" || p.type === "Document")) {
@@ -513,6 +516,15 @@ export class PageSession {
     this.mainFrameId = ft.frameTree.frame.id;
     this.url = ft.frameTree.frame.url;
   }
+
+  /** @internal how long a navigation may get no answer from the server before it fails (default 60000 ms) */
+  navAnswerMs = 60000;
+
+  /** @internal true while a request is still in flight */
+  get requestsInFlight(): boolean { return this.net.inflight.size > 0; }
+
+  /** Stops what the page is loading (a navigation that is still waiting for its download). */
+  async stopLoading(): Promise<void> { await this.call(this.cdp, "Page.stopLoading").catch(() => undefined); }
 
   async close(): Promise<void> {
     for (const s of this.oopifSessions.values()) await s?.detach().catch(() => undefined);
@@ -1912,8 +1924,16 @@ export class PageSession {
       case "navigate": {
         if (!a.url) return failf("navigate needs a url");
         try {
-          const nav: any = await this.call(this.cdp, "Page.navigate", { url: a.url }, 60000);
-          if (nav.errorText && nav.errorText !== "net::ERR_ABORTED") return failf("navigation failed: " + nav.errorText);
+          // Page.navigate answers when the page, or the download, starts. A server that answered but is still
+          // sending (a slow download whose first bytes are few) is waited for; one that gave no answer in navAnswerMs is not.
+          let dog: NodeJS.Timeout | undefined;
+          const silent = new Promise<never>((_, rej) => { dog = setTimeout(() => { if (!this.net.log.some(r => r.type === "Document" && (r.status || this.answered.has(r.id)))) rej(new Error(`Page.navigate: no answer after ${this.navAnswerMs} ms`)); }, this.navAnswerMs); });
+          const go = this.call(this.cdp, "Page.navigate", { url: a.url }, 600000);
+          go.catch(() => undefined);
+          try {
+            const nav: any = await Promise.race([go, silent]);
+            if (nav.errorText && nav.errorText !== "net::ERR_ABORTED") return failf("navigation failed: " + nav.errorText);
+          } finally { clearTimeout(dog); silent.catch(() => undefined); }
         } catch (e) { return failf("navigation failed: " + (e as Error).message); }
         return null;
       }
@@ -1937,6 +1957,10 @@ export class PageSession {
         if (p.tag !== "INPUT" || p.type !== "file") return failf(`element [${a.id}] is not a file input`);
         const o = await this.objectOf(a.id!, "el");
         try { await this.call(o!.w.cdp, "DOM.setFileInputFiles", { files: a.files, objectId: o!.objectId }); } catch (e) { return failf("upload failed: " + (e as Error).message); }
+        // read back what the input holds: a page that cleared or replaced it did not take the file
+        const held: any = await this.call(o!.w.cdp, "Runtime.callFunctionOn", { objectId: o!.objectId, functionDeclaration: "function(){return Array.from(this.files||[]).map(f=>f.name).join('\\n')}", returnByValue: true, silent: true }).catch(() => null);
+        const want = a.files.map(f => f.split(/[\\/]/).pop()).join("\n");
+        if (held?.result?.value !== undefined && held.result.value !== want) return failf(`upload: the page's input holds ${JSON.stringify(held.result.value)} after the upload, not ${JSON.stringify(want)}`);
         return null;
       }
     }

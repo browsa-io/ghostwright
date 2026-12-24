@@ -1,0 +1,27 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Downloads and uploads</title></head>
+<body>
+<h1>Files</h1>
+<p><a href="/dl/invoice?no=TAB" target="_blank">Invoice in a new tab</a></p>
+<button onclick="blobLink()">Blob invoice</button>
+<button onclick="setTimeout(() => { location.href = '/dl/invoice?no=LATE'; }, 400)">Delayed invoice</button>
+<button onclick="fetch('/dl/invoice?no=FETCH').then(r => r.blob()).then(b => { const a = document.createElement('a'); a.href = window.URL.createObjectURL(b); a.download = 'fetched.txt'; a.click(); })">Fetched invoice</button>
+<button onclick="document.getElementById('hid').click()">Choose file</button>
+<input type="file" id="hid" hidden onchange="document.getElementById('held').textContent = 'HOLDS ' + this.files[0].name">
+<div id="held" role="status"></div>
+<button>Does nothing</button>
+<button onclick="document.getElementById('held').textContent = 'TOGGLED'">Toggle</button>
+<p><a href="/dl/invoice?no=INV-100">Download INV-100</a></p>
+<button onclick="document.getElementById('prep').textContent = 'Preparing your file'; setTimeout(() => { location.href = '/dl/invoice?no=SLOW'; }, 5000)">Prepare file</button>
+<div id="prep" role="status"></div>
+<p><a href="/order/H-1" id="hl">Open the order</a> <a href="__BASE__/order/H-2">__BASE__/order/H-2</a></p>
+<p>Link <span id="lnk">__BASE__/order/L-77</span>, path <span id="pth">/order/P-88</span>, other host <span id="far">__FAR__/order/F-1</span></p>
+<script>
+function blobLink() {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob(['blob invoice\n']));
+  a.download = 'blob.txt';
+  a.click();
+}
+</script>
+</body></html>
