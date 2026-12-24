@@ -55,7 +55,7 @@ Recording is done through the MCP server, where you are the model:
 npx -y ghostwright mcp --store .ghostwright
 ```
 
-Add it to your agent as a stdio server (Claude Code: `claude mcp add --scope project ghostwright -- npx -y ghostwright mcp`). Then `learn`, `open`, `do`, `read`, `save`; the saved flow is a tool named `skill_<name>`. See docs/mcp.md in the package.
+Add it to your agent with `npx -y ghostwright mcp install` (Claude Code, Cursor, VS Code, Codex; `--print` shows the file first), or as a stdio server (Claude Code: `claude mcp add --scope project ghostwright -- npx -y ghostwright mcp`). Then `learn`, `open`, `do`, `read`, `save`; the saved flow is a tool named `skill_<name>`. See docs/mcp.md in the package.
 
 ## Rules
 

@@ -6,7 +6,24 @@ What each step still gets: the effect check ("done" means the page changed as th
 
 ## Setup
 
-Claude Code (for this project; `--scope user` for every project):
+One command writes the entry for the coding agents it finds (their config folder or file is in this folder or your home folder), merging with what is there:
+
+```
+npx -y ghostwright mcp install [--client claude-code|cursor|vscode|codex] [--scope project|user] [--print]
+```
+
+`--client` can be given more than once. The file written for Claude Code was loaded by a real Claude Code session before release; the Cursor, VS Code and Codex files follow those clients' documentation and were not tried in the apps themselves.
+
+| Client | Project file (default) | User file (`--scope user`) | Shape |
+|---|---|---|---|
+| Claude Code | `.mcp.json` | none: run `claude mcp add --scope user ghostwright -- npx -y ghostwright mcp` | `mcpServers` |
+| Cursor | `.cursor/mcp.json` | `~/.cursor/mcp.json` | `mcpServers`, `"type": "stdio"` |
+| VS Code | `.vscode/mcp.json` | none: run "MCP: Open User Configuration" and add the entry | `servers`, `"type": "stdio"` |
+| Codex | `.codex/config.toml` (Codex reads it in trusted projects) | `~/.codex/config.toml` | `[mcp_servers.ghostwright]` table |
+
+Other servers and keys in the file are kept (a JSON file is rewritten with its own indentation). A JSON file that does not parse is refused and not changed. Installing twice changes nothing; a changed JSON entry is updated. A Codex file that already has a different `[mcp_servers.ghostwright]` table is left for you to edit (TOML is appended to, not parsed). `--print` shows the file it would write and writes nothing. With no agent found it prints the entry for each client. `--store`, `--secret`, `--allow-domain`, `--reply-ms` and `--headed` given after `install` go into the entry; a secret is only its variable's name, never its value.
+
+By hand, Claude Code (for this project; `--scope user` for every project):
 
 ```
 claude mcp add --scope project ghostwright -- npx -y ghostwright mcp --store .ghostwright
@@ -15,7 +32,7 @@ claude mcp add --scope project ghostwright -- npx -y ghostwright mcp --store .gh
 Cursor (`.cursor/mcp.json`):
 
 ```json
-{ "mcpServers": { "ghostwright": { "command": "npx", "args": ["-y", "ghostwright", "mcp", "--store", ".ghostwright"] } } }
+{ "mcpServers": { "ghostwright": { "type": "stdio", "command": "npx", "args": ["-y", "ghostwright", "mcp", "--store", ".ghostwright"] } } }
 ```
 
 Any other MCP client: run `npx -y ghostwright mcp` as a stdio server (`-y` installs it without asking).

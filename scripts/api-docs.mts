@@ -1,6 +1,7 @@
 // Writes docs/api.md from the types that src/index.ts exports.
 //   npx tsx scripts/api-docs.mts            write docs/api.md
 //   npx tsx scripts/api-docs.mts --check    exit 1 when docs/api.md is out of date
+// Windows may check the file out with CRLF: --check compares with line endings normalised; it writes LF.
 // Signatures and comments come from the source, so the reference cannot drift from the code.
 import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -105,7 +106,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   if (process.argv.includes("--check")) {
     let have = "";
     try { have = readFileSync(outFile, "utf8"); } catch { /* missing */ }
-    if (have !== text) { console.error("docs/api.md is out of date: run `npm run docs`"); process.exit(1); }
+    if (have.replace(/\r\n/g, "\n") !== text) { console.error("docs/api.md is out of date: run `npm run docs`"); process.exit(1); }
     console.log("docs/api.md is up to date");
   } else {
     writeFileSync(outFile, text);

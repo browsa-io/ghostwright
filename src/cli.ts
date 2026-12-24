@@ -1,7 +1,8 @@
 #!/usr/bin/env node
-// ghostwright mcp | list | run <flow> [k=v ...] | rollback <flow> [version] | view <url> | extract | init
+// ghostwright mcp [install] | list | run <flow> [k=v ...] | rollback <flow> [version] | view <url> | extract | init
 import { copyFileSync, existsSync, readFileSync } from "node:fs";
 import { Ghostwright } from "./ghostwright.js";
+import { homedir } from "node:os";
 import { local } from "./browser.js";
 import { parseSecret } from "./secrets.js";
 import { Store } from "./store.js";
@@ -15,6 +16,8 @@ const HELP = `ghostwright: browser flows that replay without a model
   ghostwright mcp                           MCP server (stdio): a coding agent learns a task once and keeps it as a tool, no model key
                                             --secret name=ENV_VAR@https://origin (repeatable), --allow-domain <host> (repeatable),
                                             --reply-ms <ms> (how long a call waits before it answers "running", default 50000), --headed
+  ghostwright mcp install                   write the MCP entry into your coding agent's config (Claude Code, Cursor, VS Code, Codex); merges, never overwrites
+                                            --client <name> (repeatable), --scope project|user (default project), --print (show, write nothing); also --store, --secret, --allow-domain
   ghostwright init [file]                   write a quickstart script (default quickstart.mjs) to run with node
   ghostwright extract <url|file> "<what>"   read data off a page as JSON, with usage (needs --model or GHOSTWRIGHT_MODEL)
                                             --schema <file.json> for a JSON Schema of the answer
@@ -27,17 +30,19 @@ async function main(argv: string[]): Promise<number> {
   const opts: Record<string, string | boolean> = {};
   const secrets: string[] = [], domains: string[] = [];
   const args: string[] = [];
-  const VALUED = ["--secret", "--allow-domain", "--reply-ms", "--store", "--model", "--schema"];
+  const VALUED = ["--secret", "--allow-domain", "--reply-ms", "--store", "--model", "--schema", "--client", "--scope"];
   for (let i = 0; i < argv.length; i++) {
     let a = argv[i], inline: string | undefined;
     const eq = a.startsWith("--") ? a.indexOf("=") : -1;
     if (eq > 0) { inline = a.slice(eq + 1); a = a.slice(0, eq); }
-    if (a === "--headed") { if (inline !== undefined) { console.error("--headed takes no value"); return 1; } opts.headed = true; }
+    if (a === "--print") { if (inline !== undefined) { console.error("--print takes no value"); return 1; } opts.print = true; }
+    else if (a === "--headed") { if (inline !== undefined) { console.error("--headed takes no value"); return 1; } opts.headed = true; }
     else if (VALUED.includes(a)) {
       const v = inline ?? argv[++i];
       if (v === undefined || (inline === undefined && v.startsWith("--"))) { console.error(`${a} needs a value`); return 1; }
       if (a === "--secret") secrets.push(v);
       else if (a === "--allow-domain") domains.push(v);
+      else if (a === "--client" && typeof opts.client === "string") opts.client += "," + v; // repeatable
       else opts[a.slice(2)] = v;
     }
     else if (a === "-h" || a === "--help") { console.log(HELP); return 0; }
@@ -100,6 +105,16 @@ async function main(argv: string[]): Promise<number> {
     }
     case "mcp": {
       // stdio server for a coding agent: it is the model; stdout carries the protocol only
+      if (rest[0] === "install" && rest.length === 1) {
+        const { install } = await import("./install.js");
+        let r;
+        try { r = install({ cwd: process.cwd(), home: homedir(), client: opts.client as string | undefined, scope: opts.scope as string | undefined, print: !!opts.print, store: opts.store as string | undefined, secrets, domains, replyMs: opts["reply-ms"] as string | undefined, headed: !!opts.headed }); }
+        catch (e) { console.error((e as Error).message); return 1; }
+        for (const l of r.out) console.log(l);
+        for (const l of r.err) console.error(l);
+        return r.code;
+      }
+      if (opts.client || opts.scope || opts.print) { console.error("--client, --scope and --print work with mcp install only"); return 1; }
       if (rest.length) { console.error("mcp takes no arguments"); return 1; }
       const ms = opts["reply-ms"] === undefined ? undefined : Number(opts["reply-ms"]);
       await (await import("./mcp.js")).runMcp({ store, headed: !!opts.headed, secrets, allowDomains: domains, replyMs: ms, version: version() });

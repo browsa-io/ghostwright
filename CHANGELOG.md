@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.1 (2026-12-24)
+
+- `ghostwright mcp install [--client claude-code|cursor|vscode|codex] [--scope project|user] [--print]`: writes the MCP server entry into the coding agent's config (Claude Code `.mcp.json`, Cursor `.cursor/mcp.json`, VS Code `.vscode/mcp.json`, Codex `.codex/config.toml`) so nobody pastes JSON. `--client` is repeatable. Checked in a real Claude Code session; the other three follow their documentation and were not tried in the apps. Merges with the file, refuses a JSON file that does not parse, does nothing when the entry is already there, and carries `--store`, `--secret`, `--allow-domain`, `--reply-ms` and `--headed` into the entry. With no `--client` it writes for the agents it finds, or prints the entry for each. User scope: Cursor and Codex files; Claude Code and VS Code say what to run instead. See `docs/mcp.md`.
+- `npm run docs:check` compares `docs/api.md` with line endings normalised, so a CRLF checkout (Windows CI) no longer reports it out of date.
+
 ## 0.3.0 (2026-12-23)
 
 `ghostwright mcp`: an MCP server that lets a coding agent (Claude Code, Cursor, Codex) learn a website task once and keep it as a tool. The calling agent is the model, so no model key is needed. See `docs/mcp.md`.
