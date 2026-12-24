@@ -114,7 +114,7 @@ export async function runFlow<T>(gw: Ghostwright, name: string, params: Record<s
       } finally { clearTimeout(timer); }
     };
     try {
-      const rep = await bounded(runStep(gw, s, sparams, saved, output, steps.slice(0, i + 1).some(usesParams), o.deferReads ? needsRead : undefined, (recipe.meta?.read_settle as Record<string, { first: number; gap: number }> | undefined)?.[s.id]));
+      const rep = await bounded(runStep(gw, s, sparams, saved, output, steps.slice(0, i + 1).some(usesParams), o.deferReads ? needsRead : undefined, (recipe.meta?.read_settle as Record<string, { first: number; gap: number }> | undefined)?.[s.id], recipe.output));
       reports.push({ id: s.id, kind: s.kind, ms: Date.now() - t0, ...rep });
       if (s.download && !rep.skipped) await collect();
       gw.tracer.write("step", { step: s.id, kind: s.kind, status: "ok", layer: rep.layer, by: rep.by, ms: Date.now() - t0 });
@@ -340,7 +340,7 @@ export function shownTokens(s: string): string {
   return s.replace(TOKEN, (_m, kind: string, n: string, field?: string) => `%${kind === "totp" ? "TOTP:" : ""}${n}${field ? ":" + field : ""}%`);
 }
 
-async function runStep(gw: Ghostwright, s: Step, params: Record<string, unknown>, saved: Record<string, unknown>, output: Record<string, unknown>, loose = false, defer?: NeedsRead[], settle?: { first: number; gap: number }): Promise<Omit<StepReport, "id" | "kind" | "ms">> {
+async function runStep(gw: Ghostwright, s: Step, params: Record<string, unknown>, saved: Record<string, unknown>, output: Record<string, unknown>, loose = false, defer?: NeedsRead[], settle?: { first: number; gap: number }, outSchema?: Recipe["output"]): Promise<Omit<StepReport, "id" | "kind" | "ms">> {
   const act = async (a: Action) => {
     const t0 = Date.now();
     const r = a.action === "upload" ? await gw.upload(a) : await gw.session.act(a);
@@ -399,6 +399,7 @@ async function runStep(gw: Ghostwright, s: Step, params: Record<string, unknown>
       const until = Date.now() + patience(s);
       let hit = await gw.session.resolve(strict);
       while (!hit && Date.now() < until) { await new Promise(r => setTimeout(r, 250)); hit = await gw.session.resolve(strict); }
+      if (!hit && gw.session.tied > 1) throw new StepFail(`${gw.session.tied} elements match ${tpl.map(k => `${k} "${(r as any)[k]}"`).join(" or ")} (the params of this run) and the step needs one`);
       if (!hit) throw new StepFail(`no element matches ${tpl.map(k => `${k} "${(r as any)[k]}"`).join(" or ")} (the params of this run)`);
       return hit;
     }
@@ -559,7 +560,8 @@ async function runStep(gw: Ghostwright, s: Step, params: Record<string, unknown>
         const placed: Record<string, unknown> = {};
         place(placed, value, how.into);
         saved[s.save_as] = placed;
-        Object.assign(params, readLeaves(s.save_as, placed));
+        // the value as the caller sees it in the output (12, not "In stock (12 available)"): what the recording matched
+        Object.assign(params, readLeaves(s.save_as, coerce(outSchema, placed)));
         params["~origin." + s.save_as] = originOfUrl(gw.session.currentURL);
       }
       if (s.output_schema) {
@@ -673,7 +675,7 @@ async function repairStep(gw: Ghostwright, recipe: Recipe, steps: Step[], i: num
         const placed: Record<string, unknown> = {};
         place(placed, compiled ? compiled.value : value, fresh[fresh.length - 1].how?.into);
         saved[s.save_as] = placed;
-        Object.assign(params, readLeaves(s.save_as, placed));
+        Object.assign(params, readLeaves(s.save_as, coerce(recipe.output, placed)));
         params["~origin." + s.save_as] = originOfUrl(gw.session.currentURL);
       }
       return fresh;

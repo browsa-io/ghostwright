@@ -1061,6 +1061,9 @@ export class PageSession {
   }
 
   /** Finds the element a locator chain points to, reading the page first. Null when nothing matches. */
+  /** how many elements tied in the last `resolve` that found no single one (0: none matched) */
+  tied = 0;
+
   async resolve(t: Target): Promise<{ id: number; by: string } | null> {
     return this.serial(async () => {
       const sn = await this.snapshot(0);
@@ -1071,6 +1074,7 @@ export class PageSession {
       // are named alike. Position (an nth-of-type selector, the XPath) only breaks a tie that is left,
       // and decides alone only for an element that was recorded with nothing else. After a reorder or
       // a redesign position points at another item: then the step fails and is repaired.
+      this.tied = 0;
       const named = new Map<number, number>();
       const placed = new Map<number, number>();
       const firstBy = new Map<number, string>();
@@ -1124,7 +1128,7 @@ export class PageSession {
         if (n > bestN || (n === bestN && p > bestP)) { best = id; bestN = n; bestP = p; tie = false; }
         else if (n === bestN && p === bestP) tie = true;
       }
-      if (best < 0 || tie) return null;
+      if (best < 0 || tie) { if (tie) this.tied = cands.filter(id => (named.get(id) || 0) === bestN && (placed.get(id) || 0) === bestP).length; return null; }
       return { id: best, by: firstBy.get(best) || "position" };
     });
   }

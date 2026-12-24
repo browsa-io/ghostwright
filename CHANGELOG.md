@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.1 (2026-12-24)
+
+- **Fix to 0.4.0:** a reference to a value an earlier read returned typed the read's page text on replay ("In stock (20 available)", "£53.74"), but the recording had matched the read's output value (20, 53.74). It now types the output value, as the caller saw it. Where the page text and the output value are the same string nothing changes. Tests: `test/e2e/v04.test.ts`, `test/unit/cloud.test.ts`.
+- A local replay that cannot find a click target named by a read value because several elements share the name says so (`N elements match name "x" ... and the step needs one`).
+- A flow that reuses a read value now pushes to Browsa and replays there (no change to the service). `push()` drops the read's `save_as` (the read stays in the run's output) and writes `{{saved.<step>.<path>}}` as follows: a string or untyped field through a hidden twin read `<step>_ref` (`save_as`), so the typed text is the page text; an integer field, and a read by pattern, `pick` or `nested` (read by Browsa's model there), as `{{_extracts.<step>.<path>}}`. A number field is refused (`local_only`): the service would type 20 as 20.0. Each reference gets an `assertions` entry after its read, so an empty value fails the run (`invalid_output`, 0 credits) instead of typing an empty string. A value in an address is percent-encoded there too. Still refused (`local_only`, with the reason): a reference that is the whole address or starts one (Browsa does not check the origin of an address a page chose), a twin name that collides with a step id, `save_as` or another twin, and upload and download steps. Differences from a local replay: on Browsa a click on a name several elements share takes the first visible one; an integer is parsed by the service (`1.234,56` and some other formats may differ from Ghostwright's reading); a model read's value is the model's. Tests: `test/unit/cloud.test.ts`.
+
 ## 0.4.0 (2026-12-24)
 
 Three things real workflows need in saved flows. Tests: `test/e2e/v04.test.ts` (SDK), `test/e2e/v04-mcp.test.ts` (over real MCP stdio), `test/unit/v04.test.ts`; local fixture pages, headless, no model for replays.

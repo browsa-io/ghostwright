@@ -59,6 +59,28 @@ describe("0.4: a value read earlier, used later", () => {
     } finally { await gw.close(); }
   });
 
+  it.each([
+    ["In stock (22 available)", 22, "In stock (20 available)", "20", "integer"],
+    ["\u00a351.77", 51.77, "\u00a353.74", "53.74", "number"],
+    ["45.50", 45.5, "46.10", "46.1", "number"],
+  ])("a reference types the read's output value, not the page text: %s -> %s", async (first, answer, next, want, type) => {
+    const gw = await open({ model: mockModel({ extract: (i) => (/price/.test(i) ? { price: answer } : inv(i)) }), store: tempStore() });
+    try {
+      st.price = first;
+      const flow = await gw.flow("ref-coerced");
+      await flow.goto(`${base}/v04.html`);
+      const r = await flow.extract("the total price", { type: "object", properties: { price: { type } }, required: ["price"] });
+      expect(r.refs).toEqual(["%saved.s2.price%"]);
+      expect((await flow.goto(`${base}/order/%saved.s2.price%`)).ok).toBe(true);
+      const recipe = await flow.save();
+      expect(recipe.steps[2]).toMatchObject({ kind: "navigate", url: `${base}/order/{{saved.s2.price}}` });
+      st.price = next;
+      const run = await gw.run("ref-coerced");
+      expect(run.output).toEqual({ price: Number(want) });
+      expect(await say(gw)).toContain(`Order ${want}`);
+    } finally { await gw.close(); }
+  });
+
   it("an address opened later uses the value read in this run", async () => {
     const gw = await open({ model: mockModel({ extract: inv }), store: tempStore() });
     try {
@@ -87,6 +109,19 @@ describe("0.4: a value read earlier, used later", () => {
       st.invoice = "B-2077";
       await gw.run("ref-click");
       expect(await say(gw)).toContain("Order B-2077");
+    } finally { await gw.close(); }
+  });
+
+  it("elements that share the name a step needs are counted, so the step can say how many match", async () => {
+    const gw = await open({ model: mockModel({ extract: inv }), store: tempStore() });
+    try {
+      await gw.page.setContent('<a href="/a">friends</a> <a href="/b">friends</a> <a href="/c">family</a>');
+      expect(await gw.session.resolve({ role: "link", name: "friends" })).toBeNull();
+      expect(gw.session.tied).toBe(2);
+      expect((await gw.session.resolve({ role: "link", name: "family" }))?.id).toBeGreaterThan(0);
+      expect(gw.session.tied).toBe(0);
+      expect(await gw.session.resolve({ role: "link", name: "nobody" })).toBeNull();
+      expect(gw.session.tied).toBe(0);
     } finally { await gw.close(); }
   });
 

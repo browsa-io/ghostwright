@@ -88,6 +88,81 @@ export function secretNamesIn(r: Recipe): string[] {
 
 const STEP_TEXT_FIELDS: (keyof Step)[] = ["url", "value", "keys", "body", "headers", "for", "expr", "how", "source", "goal"];
 
+
+
+const SAVED_REF = /\{\{\s*saved\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_.-]+)\s*\}\}/g;
+
+/**
+ * A value an earlier read returned, for Browsa's replay. The read loses its `save_as` (it stays in the run's
+ * output, as locally). A local replay types the read's output value as the caller sees it (the output schema
+ * applied: 20, not "In stock (20 available)"). On Browsa a field the output schema leaves as text is typed as the
+ * page text by a hidden twin read (`<id>_ref`, with `save_as`, not in the output): `{{<id>_ref.<path>}}`. An
+ * integer field is `{{_extracts.<id>.<path>}}`, which the service types as the same integer. A number field is
+ * refused: the service types 20 as 20.0. A read the service asks its model for (by pattern, or `how.model`) has no
+ * twin and is `_extracts` too. Locally the value sits under the read's
+ * `into` key; Browsa's does not, so that first segment is dropped. Each reference also gets an assertion after
+ * its read: the service renders an empty value as empty text, so an empty one fails the run instead. A reference
+ * that starts an address is refused: the service opens an absolute value there as is, with no origin check.
+ */
+/** the types the output schema gives the value at a path of what a read returned ([] when it names none) */
+function typesAt(schema: Recipe["output"] | undefined, parts: string[]): string[] {
+  let s: any = schema;
+  for (const p of parts) s = !s ? undefined : /^\d+$/.test(p) ? s.items : s.properties?.[p];
+  const t = s?.type;
+  return (Array.isArray(t) ? t : t ? [t] : []).includes("string") ? [] : Array.isArray(t) ? t : t ? [t] : [];
+}
+
+function translateReads(body: Recipe): void {
+  const reads = new Map<string, Step>();
+  for (const s of body.steps) if (s.kind === "extract" && s.save_as) reads.set(s.save_as, s);
+  const used = new Set<string>();
+  const taken = new Set(body.steps.flatMap(x => [x.id, x.save_as ?? ""]));
+  const twins = new Map<string, Step>();
+  const checks = new Map<string, Set<string>>();
+  const refs = (s: Step) => JSON.stringify([s.url, s.text, s.value, s.target, s.effect, s.for]);
+  for (const s of body.steps) {
+    if (typeof s.url === "string" && /^\s*\{\{\s*saved\./.test(s.url)) {
+      throw new GhostwrightError("local_only", `flow "${body.name}" step ${s.id} opens an address a read returned (${s.url}): Browsa's replay would open an address the page chose on any host, with no origin check; Ghostwright replays that locally only (a reference inside an address, as one path segment or query value, is fine)`);
+    }
+    if (!/\{\{\s*saved\./.test(refs(s))) continue;
+    const fix = (t: string) => t.replace(SAVED_REF, (m, id: string, path: string) => {
+      const read = reads.get(id);
+      if (!read) throw new GhostwrightError("local_only", `flow "${body.name}" step ${s.id} uses ${m}, but no read step has save_as "${id}": it was not pushed to Browsa`);
+      used.add(id);
+      const into = read.how?.into;
+      let rest = path;
+      if (into) {
+        if (path !== into && !path.startsWith(into + ".")) throw new GhostwrightError("local_only", `flow "${body.name}" step ${s.id} uses ${m}, which is not under the read's "${into}": it was not pushed to Browsa`);
+        rest = path.slice(into.length + 1);
+      } else if (path === "value" || path.startsWith("value.")) {
+        // a plain value or list is wrapped as `value` locally (shortcut: unless the read itself has a field named value)
+        if (!read.how?.fields?.value && !read.output_schema?.properties?.value) rest = path.slice(6);
+      }
+      const model = read.how?.model || read.how?.match || read.how?.pick || read.how?.nested;
+      // what the local replay types is the read's output value as the caller sees it (20, 53.74); Browsa types the
+      // output read as the service coerced it (an integer as 20, a number as 20.0, 53.74 as 53.74) or a `save_as` read as page text
+      const types = typesAt(body.output, path.split("."));
+      if (types.includes("number")) throw new GhostwrightError("local_only", `flow "${body.name}" step ${s.id} uses ${m}, a number: Browsa's replay would type a whole number as 20.0 where Ghostwright types 20 (and a page's text such as "£53.74" is not what is typed either); Ghostwright replays that locally only. Make the field an integer or a string in the output to push it`);
+      const twin = !model && !types.includes("integer");
+      const where = twin ? (/^[a-z]/i.test(id) ? "" : "r") + `${id.toLowerCase().replace(/[^a-z0-9]/g, "_")}_ref`.slice(-40) : id; // a save_as is [a-z][a-z0-9_]{0,40}
+      if (twin && !twins.has(id)) {
+        const clash = taken.has(where) ? "a step id or save_as of the flow" : [...twins].find(([k, t]) => t.id === where && k !== id) ? `the twin of read ${[...twins].find(([k, t]) => t.id === where)![0]}` : "";
+        if (clash) throw new GhostwrightError("local_only", `flow "${body.name}" read ${id} needs a hidden twin read named "${where}" on Browsa, which is already ${clash}: rename a step id or save_as; it was not pushed`);
+        const t = JSON.parse(JSON.stringify(read)) as Step; t.id = where; t.save_as = where; twins.set(id, t);
+      }
+      const root = twin ? `saved["${where}"]` : `saved["_extracts"]["${id}"]`;
+      const val = root + (rest ? rest.split(".") : []).map(k => (/^\d+$/.test(k) ? `[${k}]` : `["${k}"]`)).join("");
+      (checks.get(where) ?? checks.set(where, new Set()).get(where)!).add(`${val} != null && ${val} != ""`);
+      return `{{${twin ? where : "_extracts." + id}${rest ? "." + rest : ""}}}`;
+    });
+    for (const f of ["url", "text", "value"] as const) if (typeof s[f] === "string") s[f] = fix(s[f] as string);
+    for (const f of ["target", "effect", "for"] as const) if (s[f]) s[f] = JSON.parse(fix(JSON.stringify(s[f])));
+  }
+  for (const s of body.steps) if (s.kind === "extract" && s.save_as && used.has(s.save_as) && reads.get(s.save_as) === s) delete s.save_as;
+  // a twin follows its read (the read's own `into` is not needed: a `save_as` read holds the value itself)
+  for (const [id, t] of twins) { delete t.how!.into; body.steps.splice(body.steps.findIndex(x => x.id === id) + 1, 0, t); }
+  for (const [after, exprs] of checks) (body.assertions ??= []).push(...[...exprs].map(expr => ({ after, expr })));
+}
 export class BrowsaCloud {
   private base: string;
   private f: typeof fetch;
@@ -136,12 +211,12 @@ export class BrowsaCloud {
    */
   static toBrowsa(r: Recipe, secrets?: Secrets): Recipe {
     const body = JSON.parse(JSON.stringify(r)) as Recipe;
-    // what only a local replay does: Browsa's replay would type the path as text, wait for no download, and does
-    // not resolve {{saved.<step>.<field>}} (it looks "saved" up as a saved fetch, and a page read with save_as is not placed in the output)
+    // what only a local replay does: Browsa's replay would type the path as text and wait for no download
     for (const s of body.steps) {
-      const local = s.upload ? "uploads a file" : s.download ? "downloads a file" : /\{\{\s*saved\./.test(JSON.stringify([s.url, s.text, s.value, s.target, s.effect, s.for])) ? "uses a value an earlier read returned" : "";
+      const local = s.upload ? "uploads a file" : s.download ? "downloads a file" : "";
       if (local) throw new GhostwrightError("local_only", `flow "${r.name}" step ${s.id} ${local}: Ghostwright replays that locally only; it was not pushed to Browsa`);
     }
+    translateReads(body);
     for (const s of body.steps) {
       // locators only local replays read are left out
       for (const t of [s.target, s.for?.target]) if (t) delete (t as any).within;

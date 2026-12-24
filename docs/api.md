@@ -106,7 +106,8 @@ A flow being recorded. Each call is the same as on Ghostwright and is saved as a
 | `evalMain(expr: string): Promise<any>` | Evaluates an expression in the main isolated world. |
 | `locators(id: number): Promise<Target \| null>` | The locator chain of an element of the last read. |
 | `selectorOf(id: number): Promise<string \| null>` | One CSS selector for an element of the last read, from the top document: the frames it is in come first, joined with " >>> " ("iframe#pay >>> input[name=card]"). Null when unknown. |
-| `resolve(t: Target): Promise<{ id: number; by: string; } \| null>` | Finds the element a locator chain points to, reading the page first. Null when nothing matches. |
+| `tied: number` | how many elements tied in the last `resolve` that found no single one (0: none matched) |
+| `resolve(t: Target): Promise<{ id: number; by: string; } \| null>` |  |
 | `domExtract(spec: { css?: string \| null; fields?: Record<string, string>; limit?: number; headers?: Record<string, string>; wantHeaders?: boolean; nested?: Record<string, { css: string; fields: Record<string, string>; }>; }): Promise<unknown>` | Reads `fields` under `css` in the main document (a recipe's DOM extract). |
 | `complete(prefixes: string[]): Promise<Record<string, string \| null>>` | The full page text for each prefix of a value the view cut short (null when not one). |
 | `pageJson(): Promise<{ sel: string; json: unknown; }[]>` |  |
