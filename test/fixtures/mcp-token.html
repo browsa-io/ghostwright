@@ -1,0 +1,10 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Token</title></head>
+<body style="font-family:sans-serif;margin:20px">
+<h1>Connect</h1>
+<form onsubmit="event.preventDefault();document.getElementById('status').textContent='Connected with ' + document.getElementById('tok').value">
+  <label>Token <input type="text" id="tok"></label>
+  <button type="submit">Connect</button>
+</form>
+<p id="status">Not connected</p>
+</body></html>

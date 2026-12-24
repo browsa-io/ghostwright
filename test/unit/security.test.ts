@@ -90,7 +90,8 @@ describe("lows", () => {
     expect(sameService("https://browsa.io.evil.test/cdp", "https://browsa.io")).toBe(false);
     expect(sameService("http://cdp.browsa.io/", "https://browsa.io")).toBe(false);
   });
-  it("tightens a store an older version made", () => {
+  // Unix file modes: Windows has none
+  it.skipIf(process.platform === "win32")("tightens a store an older version made", () => {
     const dir = mkdtempSync(join(tmpdir(), "gw-old-"));
     const s = new Store(join(dir, ".ghostwright"));
     s.promote({ name: "f", version: 1, params: {}, output: {}, steps: [{ id: "s1", kind: "navigate", url: "https://x.test/" }] });
@@ -108,7 +109,7 @@ describe("lows", () => {
     expect(s.inUrl("https://x.test/?u=ada%40example.com", ["mail"])).toBe(true);
     expect(s.inUrl("https://x.test/?u=ada%40example.com", ["pw"])).toBe(false);
   });
-  it("writes the store for the owner only", () => {
+  it.skipIf(process.platform === "win32")("writes the store for the owner only", () => {
     const dir = mkdtempSync(join(tmpdir(), "gw-modes-"));
     const s = new Store(join(dir, ".ghostwright"));
     s.promote({ name: "f", version: 1, params: {}, output: {}, steps: [{ id: "s1", kind: "navigate", url: "https://x.test/" }] });

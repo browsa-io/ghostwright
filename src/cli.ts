@@ -1,39 +1,57 @@
 #!/usr/bin/env node
-// ghostwright list | run <flow> [k=v ...] | rollback <flow> [version] | view <url> | extract | init
+// ghostwright mcp | list | run <flow> [k=v ...] | rollback <flow> [version] | view <url> | extract | init
 import { copyFileSync, existsSync, readFileSync } from "node:fs";
 import { Ghostwright } from "./ghostwright.js";
 import { local } from "./browser.js";
+import { parseSecret } from "./secrets.js";
 import { Store } from "./store.js";
 
 const HELP = `ghostwright: browser flows that replay without a model
 
   ghostwright list                          saved flows in .ghostwright
-  ghostwright run <flow> [key=value ...]    replay a flow (no model: a broken step fails)
+  ghostwright run <flow> [key=value ...]    replay a flow (no model: a broken step fails); --secret name=ENV_VAR@https://origin
   ghostwright rollback <flow> [version]     make an earlier version the active one
   ghostwright view <url>                    print the page view a model reads (no model, no key)
+  ghostwright mcp                           MCP server (stdio): a coding agent learns a task once and keeps it as a tool, no model key
+                                            --secret name=ENV_VAR@https://origin (repeatable), --allow-domain <host> (repeatable),
+                                            --reply-ms <ms> (how long a call waits before it answers "running", default 50000), --headed
   ghostwright init [file]                   write a quickstart script (default quickstart.mjs) to run with node
   ghostwright extract <url|file> "<what>"   read data off a page as JSON, with usage (needs --model or GHOSTWRIGHT_MODEL)
                                             --schema <file.json> for a JSON Schema of the answer
 
-Options: --store <dir> (default .ghostwright), --headed, --model <provider/model> (repairs), --version`;
+Options (also as --option=value): --store <dir> (default .ghostwright), --headed, --model <provider/model> (repairs), --version`;
 
 const version = (): string => { try { return JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version; } catch { return "unknown"; } };
 
 async function main(argv: string[]): Promise<number> {
   const opts: Record<string, string | boolean> = {};
+  const secrets: string[] = [], domains: string[] = [];
   const args: string[] = [];
+  const VALUED = ["--secret", "--allow-domain", "--reply-ms", "--store", "--model", "--schema"];
   for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (a === "--headed") opts.headed = true;
-    else if (a === "--store" || a === "--model" || a === "--schema") opts[a.slice(2)] = argv[++i];
+    let a = argv[i], inline: string | undefined;
+    const eq = a.startsWith("--") ? a.indexOf("=") : -1;
+    if (eq > 0) { inline = a.slice(eq + 1); a = a.slice(0, eq); }
+    if (a === "--headed") { if (inline !== undefined) { console.error("--headed takes no value"); return 1; } opts.headed = true; }
+    else if (VALUED.includes(a)) {
+      const v = inline ?? argv[++i];
+      if (v === undefined || (inline === undefined && v.startsWith("--"))) { console.error(`${a} needs a value`); return 1; }
+      if (a === "--secret") secrets.push(v);
+      else if (a === "--allow-domain") domains.push(v);
+      else opts[a.slice(2)] = v;
+    }
     else if (a === "-h" || a === "--help") { console.log(HELP); return 0; }
     else if (a === "-v" || a === "--version") { console.log(version()); return 0; }
+    else if (a.startsWith("-") && a.length > 1 && !/^-\d/.test(a)) { console.error(`unknown option ${a}; ghostwright --help lists them`); return 1; }
     else args.push(a);
   }
+  if (secrets.length && !["run", "mcp"].includes(args[0])) { console.error(`--secret works with run and mcp only`); return 1; }
+  if (domains.length && args[0] !== "mcp") { console.error(`--allow-domain works with mcp only`); return 1; }
   const store = String(opts.store || ".ghostwright");
   const [cmd, ...rest] = args;
   switch (cmd) {
     case "list": {
+      if (rest.length) { console.error("list takes no arguments"); return 1; }
       const flows = new Store(store).list();
       if (!flows.length) console.log(`no flows in ${store}`);
       for (const f of flows) console.log(`${f.name}  v${f.version}  ${f.steps} steps`);
@@ -48,7 +66,7 @@ async function main(argv: string[]): Promise<number> {
     case "run": {
       if (!rest[0]) break;
       const params = Object.fromEntries(rest.slice(1).map(kv => { const i = kv.indexOf("="); return [kv.slice(0, i), kv.slice(i + 1)]; }));
-      const gw = await Ghostwright.create({ browser: local({ headless: !opts.headed }), store, model: opts.model ? String(opts.model) : undefined });
+      const gw = await Ghostwright.create({ browser: local({ headless: !opts.headed }), store, model: opts.model ? String(opts.model) : undefined, secrets: Object.fromEntries(secrets.map(parseSecret)) });
       try {
         const r = await gw.run(rest[0], params);
         console.log(JSON.stringify(r.output, null, 2));
@@ -80,8 +98,16 @@ async function main(argv: string[]): Promise<number> {
       console.log(`wrote ${file}\n\nRun it with a model key (it records a flow with the model, then replays it with none):\n  OPENAI_API_KEY=sk-... node ${file}\nAnother provider: GHOSTWRIGHT_MODEL=google/gemini-3.1-flash-lite with GEMINI_API_KEY, anthropic/... with ANTHROPIC_API_KEY, openrouter/... with OPENROUTER_API_KEY.\nNo key yet? This needs none:\n  npx ghostwright view https://books.toscrape.com`);
       return 0;
     }
+    case "mcp": {
+      // stdio server for a coding agent: it is the model; stdout carries the protocol only
+      if (rest.length) { console.error("mcp takes no arguments"); return 1; }
+      const ms = opts["reply-ms"] === undefined ? undefined : Number(opts["reply-ms"]);
+      await (await import("./mcp.js")).runMcp({ store, headed: !!opts.headed, secrets, allowDomains: domains, replyMs: ms, version: version() });
+      return 0;
+    }
     case "view": {
       if (!rest[0]) break;
+      if (!/^https?:\/\/[^/\s]+/i.test(rest[0])) { console.error(`view needs a full address starting with http:// or https:// (got ${JSON.stringify(rest[0])})`); return 1; }
       const gw = await Ghostwright.create({ browser: local({ headless: !opts.headed }), store });
       try {
         await gw.goto(rest[0]);

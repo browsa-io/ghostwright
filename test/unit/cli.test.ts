@@ -49,4 +49,44 @@ describe("cli", () => {
     expect(r.status).toBe(1);
     expect(r.stderr).toMatch(/extract needs a model/);
   });
+  it("view of something that is not an address exits 1 with a message", () => {
+    const r = run("view", "notaurl");
+    expect(r.status).toBe(1);
+    expect(r.stderr).toMatch(/full address starting with http/);
+  });
+  it("bad startup options fail with a message: --secret with no value or a value, --reply-ms abc, --allow-domain with a scheme", () => {
+    for (const [args, re] of [
+      [["mcp", "--secret"], /--secret needs a value/],
+      [["mcp", "--secret", "pw"], /expected name=ENV_VAR@/],
+      [["mcp", "--reply-ms", "abc"], /--reply-ms needs a whole number/],
+      [["mcp", "--allow-domain", "https://a.test"], /--allow-domain/],
+      [["run", "x", "--secret", "pw"], /expected name=ENV_VAR@/],
+      [["mcp", "--allow-domains", "x"], /unknown option --allow-domains/],
+      [["mcp", "--secret=pw=VAR@notaurl"], /not an origin/],
+      [["mcp", "--secret=pw=VAR@https://a.test/path"], /not an origin/],
+      [["mcp", "--allow-domain=https://a.test"], /--allow-domain/],
+      [["mcp", "--reply-ms=abc"], /--reply-ms needs a whole number/],
+      [["list", "--bogus"], /unknown option --bogus/],
+      [["view", "https://a.test", "--hedaed"], /unknown option --hedaed/],
+      [["mcp", "extra"], /mcp takes no arguments/],
+      [["list", "extra"], /list takes no arguments/],
+      [["list", "--secret=pw=VAR@https://a.test"], /--secret works with run and mcp only/],
+    ] as [string[], RegExp][]) {
+      const r = run(...args);
+      expect(r.status, args.join(" ")).toBe(1);
+      expect(r.stderr, args.join(" ")).toMatch(re);
+    }
+  });
+  it("--option=value works like --option value; the help lists --reply-ms and --headed for mcp", () => {
+    const dir = mkdtempSync(join(tmpdir(), "gw-eq-"));
+    expect(run("list", `--store=${join(dir, "s")}`).stdout).toMatch(/no flows in .*s$/m);
+    const h = run("mcp", "--help").stdout;
+    expect(h).toMatch(/--reply-ms/);
+    expect(h).toMatch(/--headed/);
+  });
+  it("run takes --secret like mcp (the flow is looked up after the option is accepted)", () => {
+    const dir = mkdtempSync(join(tmpdir(), "gw-run-"));
+    const r = spawnSync(process.execPath, ["--import", TSX, cli, "run", "nothing", "--secret", "pw=SOME_VAR@https://a.test", "--store", join(dir, "s")], { encoding: "utf8", env: { ...process.env, GHOSTWRIGHT_MODEL: "" }, timeout: 60000 });
+    expect(r.stderr).toMatch(/no saved flow "nothing"/);
+  });
 });

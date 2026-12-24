@@ -1,0 +1,27 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Clicks</title>
+<style>
+body{margin:0;font:16px sans-serif;height:2000px}
+#hdr{position:fixed;top:0;left:0;right:0;height:60px;background:#246;color:#fff;z-index:5}
+button.btn{position:absolute;left:20px;width:200px}
+#a{top:40px;height:60px}
+#bt{top:300px;height:80px}
+#banner{position:fixed;left:0;right:0;top:330px;height:70px;background:#fc0;z-index:6}
+#c{top:500px;height:50px;padding:0}
+#c .tr{position:absolute;inset:0;pointer-events:none}
+#box{position:absolute;top:600px;left:20px;width:250px;height:80px;overflow:auto;border:1px solid #000}
+#box .in{height:300px;padding-top:70px}
+#full{top:800px;height:40px}
+#cover{position:absolute;top:790px;left:10px;width:260px;height:60px;background:#c33;color:#fff;z-index:4}
+</style></head>
+<body>
+<div id="hdr">Site header</div>
+<button class="btn" id="a" onclick="s('A')">Sticky target</button>
+<button class="btn" id="bt" onclick="s('BANNER')">Banner target</button>
+<div id="banner" onclick="s('BANNERCLICK')">We use cookies</div>
+<button class="btn" id="c" onclick="s('C')"><span class="tr">&nbsp;</span>Transparent centre</button>
+<div id="box"><div class="in"><button id="d" onclick="s('D')">Scrolled target</button></div></div>
+<button class="btn" id="full" onclick="s('FULL')">Fully covered</button>
+<div id="cover" onclick="s('COVER')">Promo overlay</div>
+<p id="status" style="position:fixed;bottom:0;right:0;margin:0">none</p>
+<script>function s(v){document.getElementById('status').textContent=v}</script></body></html>

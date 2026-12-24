@@ -54,7 +54,7 @@ A flow being recorded. Each call is the same as on Ghostwright and is saved as a
 | `waitForReady(o?: { timeoutMs?: number; }): Promise<{ ready: boolean; ms: number; reason?: string; }>` | Waits until the page can be read: requests and layout quiet, content shown. |
 | `tabs(): Promise<{ url: string; title: string; current: boolean; }[]>` | The open tabs with their real titles (the first is the tab Ghostwright works in). |
 | `act(instruction: string, o?: { variables?: Record<string, unknown>; }): Promise<ActOutcome>` | Does one thing on the page, described in plain words. %name% in the instruction refers to variables or secrets; the model sees only the name. |
-| `do(a: Action): Promise<ActOutcome>` | Runs an action you spell out yourself (no model), e.g. { action: "click", role: "button", name: "Save" }. |
+| `do(a: Action, o?: { record?: boolean; }): Promise<ActOutcome>` | Runs an action you spell out yourself (no model), e.g. { action: "click", role: "button", name: "Save" }. A flow does not record it, except with `record: true` (the MCP server): then an action that worked is a step, by element id. |
 | `observe(): Promise<{ view: string; elements: { id: number; role: string; name: string; state?: Record<string, string>; }[]; }>` | With no request: the page view (no model). With one: matching elements, best first, with locators. |
 | `observe(request: string): Promise<Candidate[]>` | With no request: the page view (no model). With one: matching elements, best first, with locators. |
 | `extract<T = any>(instruction: string, schema: unknown, o?: ExtractOptions): Promise<ExtractOutcome<T>>` | Reads data off the page into a schema (zod or JSON Schema). In a flow, it is compiled for replay when possible. |
@@ -87,6 +87,7 @@ A flow being recorded. Each call is the same as on Ghostwright and is saved as a
 | `schemeAllowed(url: string): boolean` | Navigation to anything but http(s) and about:blank is refused; file: only when allowed. |
 | `enforceOrigins(): Promise<void>` | Enforces allowedOrigins before requests: document requests of every frame and popup to another origin are aborted, and popups that end up elsewhere are closed. |
 | `secretInUrl: ((url: string, names: string[]) => boolean) \| null` | set by Ghostwright: does this URL carry a whole value of one of these typed secrets? |
+| `secretPosted: ((url: string, body: string, names: string[]) => boolean) \| null` | set by Ghostwright: would this request body carry a typed secret to an origin it is not allowed on? |
 | `installRouter(): Promise<void>` | One request router for the context (all frames and popups), installed for allowedOrigins or once a secret was typed. It aborts page loads to refused addresses, and GET page loads whose address carries a typed secret. It never throws: whatever goes wrong, the request is aborted. |
 | `follow(page: Page, o?: SessionOptions): Promise<PageSession>` | A session for another tab of the same browser that keeps this one's rules and state: allowed origins, the purchase guard, the secrets typed so far, the request router. |
 | `close(): Promise<void>` |  |
@@ -96,6 +97,7 @@ A flow being recorded. Each call is the same as on Ghostwright and is saved as a
 | `snapshot(expand?: number): Promise<Snapshot>` | Reads the page: the main document, readable frames and closed shadow roots. |
 | `observe(o?: ObserveOptions): Promise<View>` |  |
 | `busy(): Promise<string \| null>` | Is the page still at work: a request of the page (XHR or fetch) still in flight, however long it has taken, or a loading indicator on screen ("Running…", a spinner, aria-busy)? The reason, or null. |
+| `mixedRows(texts: string[], rows?: boolean): Promise<boolean>` | Do these texts come from different rows of a repeated list (the name of one item with the price of another)? Each text is found as the deepest element that holds it; two that meet only above alike children that each hold more than that text are from different rows. |
 | `pageStamp(): Promise<string>` | A short fingerprint of what the page shows (its text), to tell whether it changed between two moments. |
 | `waitReady(timeoutMs?: number): Promise<{ ready: boolean; ms: number; reason?: string; }>` |  |
 | `bodyText(): Promise<string>` | document.body.innerText of the main document. |
@@ -109,6 +111,7 @@ A flow being recorded. Each call is the same as on Ghostwright and is saved as a
 | `nest(css: string, inner: Record<string, string[]>[][], keys: string[]): Promise<{ css: string; fields: Record<string, string>; texts: Record<string, string>; } \| null>` | A list inside each row of a list (see locate.js nest). |
 | `holders(rows: Record<string, string[]>[], keys: string[]): Promise<{ css: string \| null; fields: Record<string, string>; texts: Record<string, string>; } \| null>` | Where values that are a part of an element's text sit (see locate.js holders). |
 | `compileCss(rows: unknown, keys: string[]): Promise<{ css: string \| null; fields: Record<string, string>; } \| null>` |  |
+| `lastAct: { t: number; navigated: boolean; scrolled: boolean; } \| null` | the last action that worked (not a wait): when it began, whether it loaded another document, and whether the page was scrolled since it loaded |
 | `act(a: Action): Promise<ActResult>` |  |
 
 ### Store
@@ -682,6 +685,19 @@ type GhostwrightEvent = | { type: "model-call"; kind: string; model: string; inp
 type ModelSpec = string | GenerateCallback | CompatibleModel | { languageModel: unknown; id?: string; price?: Price }
 ```
 
+### NeedsRead
+
+A read the flow could not do itself: the caller reads it from the page.
+
+*interface*
+
+| Member | What it is |
+|---|---|
+| `step: string` |  |
+| `what: string` |  |
+| `schema: unknown` |  |
+| `view: string` |  |
+
 ### Price
 
 US dollars per million tokens.
@@ -756,6 +772,7 @@ US dollars per million tokens.
 |---|---|
 | `repair?: boolean \| undefined` | repair broken steps with the model (default: the recipe's repair mode, "auto") |
 | `maxRepairs?: number \| undefined` | at most this many repaired steps in one run (default: recipe repair.max_steps, else every step: a redesign may break them all) |
+| `deferReads?: boolean \| undefined` | A read that did not compile needs a model. With none, do not fail: run on and list it in `needsRead` for the caller to read (the MCP server, where the calling agent is the model). |
 
 ### RunResult
 
@@ -770,6 +787,7 @@ US dollars per million tokens.
 | `repaired: string[]` |  |
 | `steps: StepReport[]` |  |
 | `meta: Meta` |  |
+| `needsRead?: NeedsRead[] \| undefined` | with `deferReads`: the reads left to the caller; `output` lacks them |
 
 ### SecretOptions
 

@@ -1,0 +1,22 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Never quiet</title>
+<style>@keyframes spin{to{transform:rotate(360deg)}}#spin{width:16px;height:16px;border:3px solid #999;border-top-color:#333;border-radius:50%;animation:spin 1s linear infinite}</style></head>
+<body>
+<h1>Dashboard</h1>
+<div id="clock">0</div><div id="count">100</div><div id="head">News one</div><div id="spin" aria-hidden="true"></div>
+<button id="go" onclick="document.getElementById('status').textContent='CLICKED'">Go</button>
+<p id="status">idle</p>
+<div id="late"></div>
+<script>
+let n = 0;
+setInterval(() => { document.getElementById("clock").textContent = String(++n); }, 100);
+let c = 100; setInterval(() => { document.getElementById("count").textContent = String(--c); }, 250);
+const heads = ["News one", "News two", "News three"]; let h = 0;
+setInterval(() => { document.getElementById("head").textContent = heads[++h % 3]; }, 700);
+setInterval(() => { fetch("/api/products.json?q=poll").catch(() => {}); }, 1000);
+// content that really loads: the page says Loading... until it arrives
+if (location.search.includes("late")) {
+  document.getElementById("late").textContent = "Loading...";
+  setTimeout(() => { document.getElementById("late").innerHTML = "<button>Report ready</button>"; }, 2500);
+}
+</script></body></html>

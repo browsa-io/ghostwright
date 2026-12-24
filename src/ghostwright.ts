@@ -5,7 +5,7 @@ import type { Page } from "playwright-core";
 import { local, type BrowserSource, type OpenedBrowser } from "./browser.js";
 import { findTokenCaptchas, injectToken, type CaptchaSolver } from "./captcha.js";
 import { BrowsaCloud, type CloudRun, type PushOptions, type PushResult, type RobotOptions } from "./cloud.js";
-import { compileExtract } from "./compile.js";
+import { compileExtract, regionsOf } from "./compile.js";
 import { PageSession, type Action, type ActResult, type Target } from "./engine/session.js";
 import type { Change } from "./engine/diff.js";
 import type { SettleConfig } from "./engine/settle.js";
@@ -148,6 +148,8 @@ export interface ExtractOptions {
   file?: string;
   /** when nothing is read while the page is still at work (a request in flight, "Running…"), how long to wait for it before reading once more (ms, default 15000; 0 turns it off) */
   waitMs?: number;
+  /** @internal an answer the caller already read (MCP: the calling agent is the model): checked against the page and compiled, no model call */
+  answer?: unknown;
 }
 
 export interface ExtractOutcome<T> {
@@ -200,6 +202,10 @@ export interface Recorder {
   stamped: number;
   /** instructions that failed while recording: they are not in the flow */
   failed: string[];
+  /** per compiled read of a part of the page that changed after the action before it: the wait for the first change and the longest pause between changes (ms) */
+  settle?: Record<string, { first: number; gap: number }>;
+  /** reads of a list after the page was scrolled: only what the recording had scrolled to is read */
+  scrollLists?: string[];
 }
 
 export class Ghostwright {
@@ -236,6 +242,7 @@ export class Ghostwright {
     session.submitGuard = o.allowPurchases ? null : SUBMIT_GUARD;
     session.allowedOrigins = o.allowedOrigins?.length ? o.allowedOrigins : null;
     session.secretInUrl = (url, names) => this.secrets.inUrl(url, names);
+    session.secretPosted = (url, body, names) => this.secrets.carriedTo(url, body, names);
     // a store made by an older version may be readable by others: owner only from now on
     this.store.tighten();
   }
@@ -632,7 +639,17 @@ export class Ghostwright {
         a.submit = !!d.submit;
         break;
       }
-      case "select": a.option = String(d.option ?? d.text ?? ""); break;
+      case "select": {
+        // the option may hold %param% like typed text (a secret is never an option)
+        const plan = planText(String(d.option ?? d.text ?? ""), vars, this.secrets, new Set());
+        const left = placeholders(plan.recipe);
+        if (left.length) {
+          const reason = `the option holds ${left.map(n => `%${n}%`).join(", ")}, which is not a variable here; nothing was selected`;
+          return { ok: false, reason, action: `select [${d.id}]`, result: emptyResult(`select [${d.id}]`, reason), steps: [] };
+        }
+        a.option = await plan.resolve(this.session.currentURL);
+        break;
+      }
       case "press": a.keys = String(d.keys ?? "Enter"); break;
       case "scroll": if ((d as any).to != null) a.to = String((d as any).to); else a.dy = Number(d.dy ?? 600); break;
       case "navigate": a.url = String(d.url ?? ""); break;
@@ -672,19 +689,41 @@ export class Ghostwright {
     return { ok: chk.ok, reason: chk.reason, action: r.action, result: r, steps, ...(dialogText != null ? { dialogText } : {}) };
   }
 
-  /** Runs an action you spell out yourself (no model), e.g. { action: "click", role: "button", name: "Save" }. */
-  async do(a: Action): Promise<ActOutcome> {
+  /**
+   * Runs an action you spell out yourself (no model), e.g. { action: "click", role: "button", name: "Save" }.
+   * A flow does not record it, except with `record: true` (the MCP server): then an action that worked is a step, by element id.
+   */
+  async do(a: Action, o: { record?: boolean } = {}): Promise<ActOutcome> {
     const b = this.begin();
-    // %name% in typed text: a secret is typed as one (its origin rule holds); anything else is refused
+    const rec = o.record ? this.recorder : null;
+    let recipeText: string | undefined;
+    // %name% in typed text: a flow param, or a secret typed as one (its origin rule holds); anything else is refused
     if (a.action === "type" && typeof a.text === "string" && placeholders(a.text).length) {
-      const plan = planText(a.text, {}, this.secrets, new Set(placeholders(a.text).filter(n => this.secrets.has(n))));
+      const plan = planText(a.text, stringify(rec?.params ?? {}), this.secrets, new Set(placeholders(a.text).filter(n => this.secrets.has(n))));
       const left = placeholders(plan.recipe);
       if (left.length) return { ok: false, action: "type", result: "", reason: `the text holds ${left.map(n => `%${n}%`).join(", ")}, which is not a secret here; nothing was typed`, meta: this.end(b) };
-      a = { ...a, text: undefined, secretText: { resolve: plan.resolve, names: plan.usedSecrets }, textShown: JSON.stringify(shownTokens(plan.recipe)) };
+      recipeText = plan.recipe;
+      a = plan.usedSecrets.length
+        ? { ...a, text: undefined, secretText: { resolve: plan.resolve, names: plan.usedSecrets }, textShown: JSON.stringify(shownTokens(plan.recipe)) }
+        : { ...a, text: await plan.resolve(this.session.currentURL) };
     }
+    // the same for a dropdown option (a param, never a secret)
+    if (a.action === "select" && typeof a.option === "string" && placeholders(a.option).length) {
+      const plan = planText(a.option, stringify(rec?.params ?? {}), this.secrets, new Set());
+      const left = placeholders(plan.recipe);
+      if (left.length) return { ok: false, action: "select", result: "", reason: `the option holds ${left.map(n => `%${n}%`).join(", ")}, which is not a param here; nothing was selected`, meta: this.end(b) };
+      a = { ...a, option: await plan.resolve(this.session.currentURL) };
+    }
+    const target = rec && a.id ? await this.session.locators(a.id) : null;
     const r = await this.session.act(a);
+    if (r.status === "challenge") await this.handleChallenge(r.challenge?.kind || "unknown");
     const chk = checkEffect(a, r, null);
     if (chk.ok) await this.followNewTab(r);
+    if (rec && chk.ok) {
+      const s = toStep(a, target, recipeText, chk.effect, this.secrets.scrub(r.action), rec.params, this.session.currentURL);
+      if (s) { s.id = this.stepId(); rec.steps.push(s); this.stamp(); for (const h of hostsOf(this.session.currentURL)) rec.hosts.add(h); }
+      else rec.failed.push(this.secrets.scrub(r.action));
+    }
     return { ok: chk.ok, action: this.secrets.scrub(r.action), result: this.secrets.scrub(r.text), reason: chk.reason, meta: this.end(b) };
   }
 
@@ -725,10 +764,31 @@ export class Ghostwright {
     }
     // The page's state when its view is taken: still at work (a request in flight, "Running…"), and what
     // it shows. A model answer takes seconds, so the work can finish meanwhile; it is judged by the view.
-    const waitMs = o.waitMs ?? 15000;
+    const given = o.answer !== undefined;
+    const waitMs = given ? 0 : (o.waitMs ?? 15000);
     const wasBusy = waitMs > 0 ? await this.session.busy() : null;
     const stamp = waitMs > 0 ? await this.session.pageStamp() : "";
-    let { value } = await this.modelExtract(instruction, sch, o.budget);
+    let value: unknown;
+    if (given) {
+      const c = sch.check(coerce(sch.json, o.answer));
+      if (!c.ok) throw new ActionError(`the answer does not fit the schema: ${c.error}`);
+      value = c.value;
+      const thin = (function find(v: unknown, path: string): string | null {
+        if (typeof v === "string") return !v.trim() || (v.trim().length < 2 && !/\d/.test(v)) ? path || "the answer" : null;
+        if (Array.isArray(v)) { for (const [i, x] of v.entries()) { const r = find(x, `${path}[${i}]`); if (r) return r; } return null; }
+        if (v && typeof v === "object") { for (const [k, x] of Object.entries(v)) { const r = find(x, path ? `${path}.${k}` : k); if (r) return r; } }
+        return null;
+      })(value, "");
+      if (thin) throw new ActionError(`the answer holds an empty or one-letter value (a single digit is fine) at ${thin}: read the page's own text for it; nothing was kept`);
+      // a record whose fields come from different rows of the page (one item's name, another's price)
+      // (a single object is not refused for the same place in two cards side by side: each card's own total)
+      const lists = Array.isArray(value) || !value || typeof value !== "object" ? Array.isArray(value) : Object.values(value as object).some(Array.isArray);
+      const records: unknown[] = Array.isArray(value) ? value : value && typeof value === "object" ? (lists ? Object.values(value as object).filter(Array.isArray).flat() : [value]) : [];
+      for (const rec of records.slice(0, 30)) {
+        const strs = rec && typeof rec === "object" && !Array.isArray(rec) ? Object.values(rec as object).filter((x): x is string => typeof x === "string" && x.trim().length >= 2) : [];
+        if (strs.length >= 2 && await this.session.mixedRows(strs, lists).catch(() => false)) throw new ActionError(`the answer mixes rows: ${strs.map(x => JSON.stringify(x.slice(0, 40))).join(" and ")} are not from the same item on the page; nothing was kept`);
+      }
+    } else ({ value } = await this.modelExtract(instruction, sch, o.budget));
     // Nothing read, and the page was at work when it was read, is at work now, or has changed since:
     // wait for it, a bounded time, and read once more before an empty answer is returned
     if (isEmptyAnswer(value) && waitMs > 0) {
@@ -749,8 +809,34 @@ export class Ghostwright {
     // names the view cut short (and, in a flow, the step that replays it)
     const compiled = await compileExtract({ session: this.session, id, goal: instruction, answer: value, schema: sch, captured: this.session.captured, params: rec?.params ?? {} }).catch(() => null);
     if (compiled) value = this.secrets.scrubJSON(compiled.value);
+    else if (given) {
+      // an answer that did not compile is kept only when its words are on the page
+      const text = (await this.view("page", 16000, true, 0, true)).text;
+      // the view shortens long text: the page's own full text counts too
+      const full = await this.session.bodyText().catch(() => "");
+      const strings: string[] = [], numbers: number[] = [];
+      JSON.stringify(value, (_, v) => { if (typeof v === "string") strings.push(v); else if (typeof v === "number") numbers.push(v); return v; });
+      const missing = strings.find(x => x.trim().length >= 2 && !onPage(x, text, full));
+      if (missing) throw new ActionError(`the answer holds ${JSON.stringify(missing.slice(0, 80))}, which is not on the page; nothing was kept`);
+      // a number is on the page as a whole number (1 is not the 1 in 10 or 1.5; thousands separators do not count)
+      const plain = (full || text).replace(/(\d),(?=\d{3}(?!\d))/g, "$1");
+      const absent = numbers.find(n => !new RegExp(`(?<![\\d.])${String(n).replace(/[.+-]/g, "\\$&")}(?!\\d|\\.\\d)`).test(plain));
+      if (absent !== undefined) throw new ActionError(`the answer holds the number ${absent}, which is not on the page as a whole number; nothing was kept`);
+    }
     if (rec) {
-      if (compiled) { layer = compiled.layer; rec.steps.push(...compiled.steps); }
+      if (compiled) {
+        layer = compiled.layer; rec.steps.push(...compiled.steps);
+        // a part of the page that changed after the action before this read: a replay waits for it to change and settle
+        const act = this.session.lastAct;
+        for (const s of compiled.steps) {
+          if (s.kind !== "extract" || s.from !== "page" || !s.how || s.how.model) continue;
+          if (act && !act.navigated) {
+            const m = await this.session.mutInfo(act.t, regionsOf(s.how)).catch(() => null);
+            if (m && m.n > 0) (rec.settle ??= {})[s.id] = { first: m.first, gap: m.gap };
+          }
+          if (act?.scrolled && s.how.css) (rec.scrollLists ??= []).push(s.id);
+        }
+      }
       else rec.steps.push({ id, kind: "extract", from: "page", how: { model: true }, schema_ref: "output", goal: instruction, output_schema: sch.json });
       this.stamp();
       mergeOutput(rec.output, sch.json);
@@ -1058,8 +1144,22 @@ export class Flow {
       ...(assertions.length ? { assertions } : {}),
       // a flow that types secrets keeps its repairs for review unless told otherwise
       repair: { mode: o.repair ?? (rec.steps.some(s => /\{\{\s*(secret|totp)\s*:/.test(s.text || "")) ? "review" : "auto"), max_steps: Math.min(20, Math.max(1, o.maxRepairs ?? Math.max(3, rec.steps.length))) },
-      meta: { created_at: new Date().toISOString(), recorded_with: "ghostwright", hosts: [...rec.hosts].sort() },
+      meta: { created_at: new Date().toISOString(), recorded_with: "ghostwright", hosts: [...rec.hosts].sort(), ...(rec.settle ? { read_settle: rec.settle } : {}) },
     });
+    for (const id of rec.scrollLists || []) {
+      const message = `flow "${recipe.name}": read ${id} reads a list after a scroll step; a replay scrolls as recorded and reads what that loads, so a list behind infinite scroll is read only as far as this recording scrolled`;
+      this.gw.emit({ type: "warning", flow: recipe.name, message });
+      this.gw.tracer.write("warning", { flow: recipe.name, step: id, message });
+      if (this.gw.warn) console.warn("[ghostwright] " + message);
+    }
+    for (const [id, st] of Object.entries((rec.settle || {}) as Record<string, { gap?: number }>)) {
+      if (!(Number(st.gap) > 0)) continue;
+      const still = Math.min(5000, Math.max(1000, 2 * Number(st.gap)));
+      const message = `flow "${recipe.name}": read ${id} reads a part of the page that filled in over time when recorded; a replay reads it once it has been still for ${still} ms, so on a slower page rows that arrive further apart than that are read partly, with no error`;
+      this.gw.emit({ type: "warning", flow: recipe.name, message });
+      this.gw.tracer.write("warning", { flow: recipe.name, step: id, message });
+      if (this.gw.warn) console.warn("[ghostwright] " + message);
+    }
     this.gw.store.promote(recipe);
     this.gw.recorder = null;
     this.gw.tracer.write("save", { flow: recipe.name, version: recipe.version, steps: recipe.steps.length });

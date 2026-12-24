@@ -1,0 +1,26 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Canvas app</title>
+<style>body{margin:0}canvas{width:400px;height:300px;display:block;background:#eee}
+flt-semantics-placeholder{position:absolute;left:-1px;top:-1px;width:1px;height:1px;display:block}
+#sem{position:absolute;left:0;top:0}#sem [role=button]{position:absolute;width:120px;height:40px}</style></head>
+<body>
+<canvas id="c" width="400" height="300"></canvas>
+<flt-semantics-placeholder role="button" tabindex="0" aria-label="Enable accessibility"></flt-semantics-placeholder>
+<div id="sem"></div><p id="log" style="position:fixed;bottom:0">0</p>
+<script>
+let clicks = 0;
+const ph = document.querySelector("flt-semantics-placeholder");
+const act = () => {
+  clicks++; document.getElementById("log").textContent = String(clicks);
+  if (document.querySelector("#sem [role=button]")) return;
+  const sem = document.getElementById("sem");
+  ["Add item", "Open settings", "Sign out"].forEach((t, i) => {
+    const b = document.createElement("div");
+    b.setAttribute("role", "button"); b.setAttribute("aria-label", t); b.style.top = (20 + i * 60) + "px"; b.style.left = "20px";
+    b.addEventListener("click", () => { document.getElementById("log").textContent = "PICKED " + t; });
+    sem.appendChild(b);
+  });
+  ph.remove();
+};
+ph.addEventListener("click", act); ph.addEventListener("keydown", e => { if (e.key === "Enter") act(); });
+</script></body></html>

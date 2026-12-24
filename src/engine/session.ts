@@ -246,6 +246,7 @@ export class PageSession {
   private rev = new Map<number, { world: string; local: number; backend?: number }>();
   private nextGid = 1;
   private gidEpoch = -1;
+  private semanticsEpoch = -1;
   private gen = 0;
 
   private epoch = 0;
@@ -324,10 +325,45 @@ export class PageSession {
       void c.finally(() => this.popupChecks.delete(c));
     });
     for (const p of ctx.pages()) void police(p);
+    this.guardAllRedirects();
+  }
+
+  private redirectsOn = false;
+  /** every tab, now and later (idempotent); needed for allowedOrigins and once a secret was typed */
+  private guardAllRedirects(): void {
+    for (const p of this.context.pages()) void this.guardRedirects(p);
+    if (this.redirectsOn) return;
+    this.redirectsOn = true;
+    this.context.on("page", p => void this.guardRedirects(p));
+  }
+
+  /**
+   * The request router does not see the hops of a redirect: a link on an allowed page that redirects to
+   * another host would reach that server before the page was sent back. Document requests (every frame)
+   * are paused here, redirect hops included, and one outside allowedOrigins fails before it is sent.
+   */
+  private guarded = new WeakSet<Page>();
+  private async guardRedirects(p: Page): Promise<void> {
+    if (this.guarded.has(p)) return;
+    this.guarded.add(p);
+    try {
+      const c = await this.context.newCDPSession(p);
+      c.on("Fetch.requestPaused", (e: any) => {
+        const url = String(e.request?.url || "") + String(e.request?.urlFragment || ""); // CDP gives the fragment apart; the target page can read it
+        // the first request of a navigation is the router's (it says why); the hops of a redirect are ours
+        // ...and so is a hop whose address carries a typed secret to an origin it is not allowed on
+        const refuse = !!e.redirectedRequestId && (!!this.navAllowed(url) || !!(this.secretPosted && this.typedSecrets.size && this.secretPosted(url, url, [...this.typedSecrets])));
+        if (refuse && e.frameId) { this.blockedNav = url; this.blockedWhy = ""; }
+        void c.send(refuse ? "Fetch.failRequest" : "Fetch.continueRequest", refuse ? { requestId: e.requestId, errorReason: "BlockedByClient" } : { requestId: e.requestId }).catch(() => undefined);
+      });
+      await c.send("Fetch.enable", { patterns: [{ urlPattern: "*", resourceType: "Document", requestStage: "Request" }] });
+    } catch { /* the page closed */ }
   }
 
   /** set by Ghostwright: does this URL carry a whole value of one of these typed secrets? */
   secretInUrl: ((url: string, names: string[]) => boolean) | null = null;
+  /** set by Ghostwright: would this request body carry a typed secret to an origin it is not allowed on? */
+  secretPosted: ((url: string, body: string, names: string[]) => boolean) | null = null;
   private routerOn = false;
 
   /**
@@ -356,6 +392,10 @@ export class PageSession {
             try { popup = r.frame().page() !== this.active.page; } catch { popup = true; }
             if (popup && this.blockedPopups.length < 5) this.blockedPopups.push(url);
           }
+        } else if (this.secretPosted && this.typedSecrets.size && r.method() !== "GET" && r.isNavigationRequest() && this.secretPosted(url, r.postData() || "", [...this.typedSecrets])) {
+          abort = true;
+          this.blockedNav = url;
+          this.blockedWhy = "the request carried a secret to an origin it is not allowed on and was not sent";
         } else if (this.secretInUrl && this.typedSecrets.size && r.method() === "GET" && r.isNavigationRequest() && this.secretInUrl(url, [...this.typedSecrets])) {
           abort = true;
           this.blockedNav = url;
@@ -397,6 +437,7 @@ export class PageSession {
     s.allowedOrigins = this.allowedOrigins;
     s.allowFileUrls = this.allowFileUrls;
     s.secretInUrl = this.secretInUrl;
+    s.secretPosted = this.secretPosted;
     s.typedSecrets = this.typedSecrets;
     s.blockedPopups = this.blockedPopups;
     s.popupChecks = this.popupChecks;
@@ -834,6 +875,14 @@ export class PageSession {
       if (e instanceof ChallengeError) return challengeView(e.ch, title, url);
       throw e;
     } finally { this.allRows = false; }
+    // a canvas app (Flutter web) hides its controls until its accessibility placeholder is clicked: once per document
+    if (this.semanticsEpoch !== sn.epoch && sn.items.filter(e => e.interactive).length < 3) {
+      this.semanticsEpoch = sn.epoch;
+      if ((await this.evalIn(await this.ensureMain(), "__pv.semantics()").catch(() => ({ value: 0 }))).value) {
+        await sleep(300); // shortcut: fixed wait for the tree to be built, when apps need longer poll until items appear
+        sn = await this.snapshot(0);
+      }
+    }
     this.vol.note(this.last, sn);
     this.last = sn;
     return buildView(sn, o);
@@ -862,6 +911,42 @@ export class PageSession {
       } catch { /* cannot read the page: not known to be busy */ }
       return null;
     });
+  }
+
+  /**
+   * Do these texts come from different rows of a repeated list (the name of one item with the price of
+   * another)? Each text is found as the deepest element that holds it; two that meet only above alike children that each hold
+   * more than that text are from different rows.
+   */
+  async mixedRows(texts: string[], rows = true): Promise<boolean> {
+    return !!(await this.evalMain(`((strs, rows) => {
+      const norm = s => String(s).replace(/\\s+/g, ' ').trim();
+      const find = s => {
+        let best = null;
+        for (const e of document.body.querySelectorAll('*')) {
+          if (!norm(e.textContent).includes(s)) continue;
+          if (!Array.from(e.children).some(c => norm(c.textContent).includes(s))) { best = e; break; }
+        }
+        return best;
+      };
+      const els = strs.map(s => find(norm(s)));
+      if (els.some(e => !e)) return false;
+      for (let i = 0; i < els.length; i++) for (let j = i + 1; j < els.length; j++) {
+        const a = els[i], b = els[j];
+        if (a === b || a.contains(b) || b.contains(a)) continue;
+        let lca = a; while (lca && !lca.contains(b)) lca = lca.parentElement;
+        if (!lca) continue;
+        const branch = (x) => { while (x.parentElement !== lca) x = x.parentElement; return x; };
+        const ba = branch(a), bb = branch(b);
+        const alike = ba.tagName === bb.tagName && ba.className === bb.className;
+        // each branch holds more than its text: a row with other fields (one item's name next to its own price)
+        // one object (not a list of rows): the same place in two cards side by side (each card's own total) is not a mix of one item's fields
+        const rel = (x, root) => { const p = []; while (x && x !== root) { p.push(x.tagName + Array.from(x.parentElement.children).indexOf(x)); x = x.parentElement; } return p.join('>'); };
+        const listLike = rows || rel(a, ba) !== rel(b, bb);
+        if (alike && listLike && norm(ba.textContent) !== norm(a.textContent) && norm(bb.textContent) !== norm(b.textContent)) return true;
+      }
+      return false;
+    })(${JSON.stringify(texts)}, ${rows})`));
   }
 
   /** A short fingerprint of what the page shows (its text), to tell whether it changed between two moments. */
@@ -1067,8 +1152,23 @@ export class PageSession {
 
   // ---- act ------------------------------------------------------------------------
 
-  act(a: Action): Promise<ActResult> {
-    return this.serial(() => this.actNow(a));
+  /** the last action that worked (not a wait): when it began, whether it loaded another document, and whether the page was scrolled since it loaded */
+  lastAct: { t: number; navigated: boolean; scrolled: boolean } | null = null;
+
+  async act(a: Action): Promise<ActResult> {
+    const t = Date.now(), ep = this.epoch;
+    const r = await this.serial(() => this.actNow(a));
+    const kind = String(a.action || "").trim().toLowerCase();
+    if (r.status === "ok" && !["wait", "hover", "dialog"].includes(kind)) {
+      const navigated = this.epoch !== ep || kind === "navigate";
+      this.lastAct = { t, navigated, scrolled: navigated ? false : kind === "scroll" || !!this.lastAct?.scrolled };
+    }
+    return r;
+  }
+
+  /** @internal what changed on the page since a time, in the parts of it that match the selectors (see pageview.js) */
+  async mutInfo(since: number, sels: string[]): Promise<{ n: number; first: number; gap: number; quiet: number }> {
+    return this.serial(async () => JSON.parse(String((await this.evalIn(await this.ensureMain(), `__pv.mutInfo(${since}, ${JSON.stringify(sels)})`)).value || "{}")));
   }
 
   private async actNow(a: Action): Promise<ActResult> {
@@ -1598,6 +1698,7 @@ export class PageSession {
         editable: !!this.isContentEditable && this.tagName !== 'INPUT' && this.tagName !== 'TEXTAREA',
         // an explicit method="get" (a form with no method is often a script's login form: the network stop covers it)
         method: f ? (f.getAttribute('method') || '').trim().toLowerCase() : null,
+        formAction: f ? (() => { try { return new URL(f.getAttribute('action') || '', d.baseURI).href; } catch (e) { return ''; } })() : '',
         getSubmit: f ? Array.from(f.elements || []).some(e => (e.tagName === 'BUTTON' || e.tagName === 'INPUT') && e.hasAttribute('formmethod') && String(e.formMethod).toLowerCase() === 'get') : false,
         maxlen: typeof this.maxLength === 'number' ? this.maxLength : -1 });
     }`));
@@ -1608,9 +1709,12 @@ export class PageSession {
     // a form that sends its fields in the address: the secret would end up in a URL
     if (facts.method === "get" || facts.getSubmit) return guardf("a secret is not typed into a form that sends its fields in the address (GET)");
     const value = await a.secretText!.resolve(facts.url); // origin rule of every secret, for this document
+    // a form that posts somewhere else: the secret must be allowed there too (SecretOriginError)
+    if (facts.formAction && /^https?:/.test(facts.formAction) && new URL(facts.formAction).origin !== new URL(facts.url).origin) await a.secretText!.resolve(facts.formAction);
     // from now on a page load that carries this secret in its address is stopped
     for (const n of a.secretText!.names) this.typedSecrets.add(n);
     await this.installRouter();
+    this.guardAllRedirects();
     if (facts.maxlen > 0 && [...value].length > facts.maxlen) return guardf(`the field takes at most ${facts.maxlen} characters and the secret is longer; nothing was typed`);
     if (this.epoch !== epoch) return failf("the page changed before typing; nothing was typed");
     const origin = new URL(facts.url).origin;

@@ -1,0 +1,14 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Inventory</title></head>
+<body style="font-family:sans-serif;margin:20px">
+<h1>Inventory</h1>
+<label>Filter <input id="flt" type="text"></label> <button id="fb" onclick="draw()">Apply</button>
+<table id="t"><thead><tr><th>Item</th><th><button id="sp" onclick="srt('p')">Price</button></th><th><button id="ss" onclick="srt('s')">Stock</button></th></tr></thead><tbody></tbody></table>
+<script>
+const R = [{"n": "Mug 01", "p": 6.25, "s": 20}, {"n": "Plate 02", "p": 7.5, "s": 6}, {"n": "Te 03", "p": 8.75, "s": 15}, {"n": "Mug 04", "p": 10.0, "s": 1}, {"n": "Plate 05", "p": 11.25, "s": 9}, {"n": "Te 06", "p": 12.5, "s": 18}, {"n": "Mug 07", "p": 13.75, "s": 4}, {"n": "Plate 08", "p": 15.0, "s": 13}, {"n": "Te 09", "p": 16.25, "s": 21}, {"n": "Mug 10", "p": 17.5, "s": 7}, {"n": "Plate 11", "p": 18.75, "s": 16}, {"n": "Te 12", "p": 20.0, "s": 2}, {"n": "Mug 13", "p": 21.25, "s": 10}, {"n": "Plate 14", "p": 22.5, "s": 19}, {"n": "Te 15", "p": 23.75, "s": 5}, {"n": "Mug 16", "p": 25.0, "s": 14}, {"n": "Plate 17", "p": 26.25, "s": 22}, {"n": "Te 18", "p": 27.5, "s": 8}, {"n": "Mug 19", "p": 28.75, "s": 17}, {"n": "Plate 20", "p": 30.0, "s": 3}, {"n": "Te 21", "p": 31.25, "s": 11}, {"n": "Mug 22", "p": 32.5, "s": 20}, {"n": "Plate 23", "p": 33.75, "s": 6}, {"n": "Te 24", "p": 35.0, "s": 15}, {"n": "Mug 25", "p": 36.25, "s": 0}, {"n": "Plate 26", "p": 37.5, "s": 9}, {"n": "Te 27", "p": 38.75, "s": 18}, {"n": "Mug 28", "p": 40.0, "s": 4}, {"n": "Plate 29", "p": 41.25, "s": 12}, {"n": "Te 30", "p": 42.5, "s": 21}];
+let dir = 1, key = "p", cur = R;
+function draw() { cur = R.filter(r => r.n.toLowerCase().includes(flt.value.toLowerCase())).sort((a, b) => (a[key] - b[key]) * dir); document.querySelector("tbody").innerHTML = cur.map(r => "<tr><td>" + r.n + "</td><td>$" + r.p.toFixed(2) + "</td><td>" + r.s + "</td></tr>").join(""); }
+draw();
+function srt(k) { key = k; dir = -dir; draw(); }
+</script>
+</body></html>

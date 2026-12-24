@@ -22,17 +22,19 @@ const PHRASES = [
   "charge (my|the|your|this) (card|account)", "charge card",
   // German
   "jetzt kaufen", "zahlungspflichtig bestellen", "kostenpflichtig bestellen", "bestellung (aufgeben|abschicken|abschliessen|absenden)",
-  "jetzt bezahlen", "kaufen und bezahlen", "jetzt bestellen", "jetzt spenden",
+  "jetzt bezahlen", "kaufen und bezahlen", "jetzt bestellen", "jetzt spenden", "kostenpflichtig kaufen", "zahlung abschliessen", "kauf abschliessen",
   // French
   "acheter maintenant", "payer maintenant", "valider (la |ma |votre )?commande", "confirmer (la |ma )?commande",
   "confirmer et payer", "commander maintenant", "commande avec obligation de paiement", "payer \\S*\\d\\S*", "faire un don",
+  "finaliser (la |ma |votre )?(commande|achat)", "passer (la |ma )?commande", "valider (mon |votre )?(achat|paiement)", "payer (la |ma |votre )?commande",
   // Spanish
   "realizar (el |tu )?pedido", "comprar ahora", "pagar ahora", "confirmar (el )?pedido", "confirmar (la )?compra",
   "confirmar y pagar", "finalizar pedido", "pedido con obligacion de pago", "donar",
+  "finalizar (la |tu |mi )?compra", "completar (la |tu |mi )?(compra|pedido)", "realizar (la |el |mi |tu )?(compra|pago)", "pagar (la |mi |tu )?(compra|pedido)", "comprar ya",
   // Italian
-  "acquista ora", "effettua (l )?ordine", "conferma (l )?ordine", "conferma e paga", "paga ora", "ordine con obbligo di pagamento", "dona ora",
+  "acquista ora", "effettua (l )?ordine", "conferma (l )?ordine", "conferma e paga", "paga ora", "paga adesso", "acquista adesso", "ordina ora", "(completa|finalizza|conferma) (l )?(ordine|acquisto)", "effettua (il )?pagamento", "ordine con obbligo di pagamento", "dona ora",
   // Portuguese
-  "comprar agora", "fazer (o )?pedido", "finalizar (o )?pedido", "pagar agora", "confirmar e pagar", "encomenda com obrigacao de pagamento",
+  "comprar agora", "fazer (o )?pedido", "finalizar (o |a |sua )?(pedido|compra)", "concluir (o |a |sua )?(pedido|compra)", "efetuar (o )?pagamento", "realizar (o )?pagamento", "pagar agora", "pagar pedido", "confirmar e pagar", "encomenda com obrigacao de pagamento",
   // Dutch
   "bestelling plaatsen", "nu kopen", "nu betalen", "bestellen en betalen", "bestelling met betalingsverplichting",
   // Polish
@@ -44,9 +46,9 @@ const PHRASES = [
   // Russian
   "оформить заказ", "подтвердить заказ", "оплатить", "купить сейчас", "купить в 1 клик",
   // Chinese
-  "提交订单", "立即购买", "确认订单", "确认支付", "立即支付", "去支付", "立即下单", "马上购买", "提交訂單", "立即購買", "確認訂單", "立即付款",
+  "提交订单", "立即购买", "确认订单", "确认支付", "立即支付", "去支付", "立即下单", "马上购买", "提交訂單", "立即購買", "確認訂單", "立即付款", "确认付款", "确认购买", "去付款", "支付订单", "確認付款",
   // Japanese
-  "注文を確定", "注文する", "購入する", "今すぐ購入", "今すぐ買う", "支払う", "お支払い", "注文確定", "購入手続き",
+  "注文を確定", "注文する", "購入する", "今すぐ購入", "今すぐ買う", "支払う", "お支払い", "注文確定", "購入手続き", "購入を確定", "支払いを確定", "購入確定", "今すぐ支払",
   // Korean
   "주문하기", "결제하기", "구매하기", "바로구매", "주문 완료",
 ];
@@ -90,6 +92,14 @@ const SOFT_ID_RE = /subscribe|free.?trial/i;
 // labels that look close but do not buy
 const SAFE_RE = / (add to (cart|basket|bag|list|wish ?list)|proceed to checkout|go to checkout|checkout now|view cart|buy again|in den warenkorb|zur kasse|ajouter au panier|a[nñ]adir (a la|al) (cesta|carrito)|aggiungi al carrello|adicionar ao carrinho|in winkelwagen|unsubscribe|abmelden|se desabonner|desuscribirse|abonnement kundigen|cancel (my |your )?subscription|加入购物车|カートに入れる|장바구니) /;
 
+// A button whose own short label holds an amount ("Start my plan $9/mo", "Unlock $4.99", "Kaufen $9")
+// states what it charges. Not a price range, a saving, a filter or a cart button.
+const PRICE = /(?:[$€£¥₩₽]\s?\d|\d\s?[$€£¥₩₽]|\b\d+(?:[.,]\d+)?\s?(?:usd|eur|gbp|chf)\b)/;
+// (tip and top up are judged by their own phrases, which need money in play)
+const PRICE_SAFE = / (tip|top up|save|saving|savings|off|under|over|from|up to|filter|range|between|less than|more than|min|max|discount|coupon|reviews?|shipping|free|sort|price|prices|add to (cart|basket|bag|list)|sparen|ersparnis|rabatt|economisez|ahorra|risparmia|poupe|bis|ab) /;
+// Buy and pay words, German, French, Spanish, Italian and Portuguese, when they are the whole label of a button
+const BUY_WORD_WHOLE = /^ (?:支付|付款|购买|下单|立即下单|購入|支払い|お支払い|ご購入|注文|(?:(?:jetzt )?(?:kaufen|bezahlen|zahlen)(?: jetzt)?|(?:acheter|payer|paiement|comprar|pagar|compra|acquista|acquistare|paga|pagare)(?: (?:maintenant|ahora|agora|ora|ya|online))?)) $/;
+
 const MAX_LABEL = 90; // longer text is a container, not a control's label
 
 /** No accents (Hangul and kana kept whole). Letter case is left alone. */
@@ -98,9 +108,12 @@ function fold(text: string): string {
   return t.replace(/ß/g, "ss").replace(/ł/g, "l").replace(/ı/g, "i").replace(/ø/g, "o").replace(/æ/g, "ae");
 }
 
-/** Lower case, no accents, punctuation to spaces, padded with spaces. */
+// soft hyphens and zero-width characters hide a word from a match ("Pay\u00ad now")
+const INVISIBLE = /[\u00ad\u200b-\u200d\u2060\ufeff]/g;
+
+/** Lower case, no accents, no invisible characters, punctuation to spaces, padded with spaces. */
 export function normaliseLabel(text: string): string {
-  const t = fold(String(text || "").toLowerCase().replace(/&/g, " and ")).replace(/[^\p{L}\p{N}$€£¥₩₽]+/gu, " ");
+  const t = fold(String(text || "").replace(INVISIBLE, "").toLowerCase().replace(/&/g, " and ")).replace(/[^\p{L}\p{N}$€£¥₩₽]+/gu, " ");
   return " " + t.replace(/\s+/g, " ").trim() + " ";
 }
 
@@ -165,10 +178,15 @@ export function controlBuys(f: ControlFacts): string | null {
   // what they say is not something a click on them does
   if (f.passive && !submit) return null;
   // a buying phrase in any label wins over a safe phrase in another label
+  const tagButton = ["button", "input"].includes((f.tag || "").toLowerCase()) || submit || f.type === "button";
+  const button = tagButton || f.role === "button";
   for (const l of labels) {
     if (SAFE_RE.test(l)) continue;
     const m = PHRASE_RE.exec(l) || CJK_RE.exec(l);
     if (m) return m[0].trim();
+    if (button && !f.passive && BUY_WORD_WHOLE.test(l)) return l.trim();
+    // (a real button; a box with role=button and a price in its label is often a summary, judged by what its script submits)
+    if (tagButton && !f.passive && l.trim().split(" ").length <= 7 && PRICE.test(l) && !PRICE_SAFE.test(l) && (l.match(new RegExp(PRICE.source, "g")) || []).length === 1) return `a button that names a price: ${l.trim()}`;
     if (submit && EXACT_SUBMIT.test(l)) return l.trim();
     if (f.money && !SOFT_SAFE_RE.test(l)) {
       const s = SOFT_RE.exec(l) || SOFT_CJK_RE.exec(l) || SOFT_WHOLE.exec(l);

@@ -2,7 +2,7 @@
 // acts, and checks the effect. A step that breaks is repaired with one model
 // call; the repaired recipe becomes the active version only after the whole
 // run passed (output valid, assertions true).
-import { compileExtract, readDom, ReadChanged, readJSON } from "./compile.js";
+import { compileExtract, readDom, ReadChanged, readJSON, regionsOf } from "./compile.js";
 import type { Action, Target } from "./engine/session.js";
 import { FlowError, GhostwrightError, SecretOriginError } from "./errors.js";
 import { checkEffect, type Ghostwright, type Meta } from "./ghostwright.js";
@@ -16,7 +16,15 @@ export interface RunOptions {
   repair?: boolean;
   /** at most this many repaired steps in one run (default: recipe repair.max_steps, else every step: a redesign may break them all) */
   maxRepairs?: number;
+  /**
+   * A read that did not compile needs a model. With none, do not fail: run on and list it in `needsRead`
+   * for the caller to read (the MCP server, where the calling agent is the model).
+   */
+  deferReads?: boolean;
 }
+
+/** A read the flow could not do itself: the caller reads it from the page. */
+export interface NeedsRead { step: string; what: string; schema: unknown; view: string }
 
 export interface StepReport { id: string; kind: string; layer: "replay" | "fetch" | "page_json" | "css" | "model" | "repair"; ms: number; by?: string; repaired?: boolean; skipped?: boolean }
 
@@ -30,6 +38,8 @@ export interface RunResult<T = any> {
   repaired: string[];
   steps: StepReport[];
   meta: Meta;
+  /** with `deferReads`: the reads left to the caller; `output` lacks them */
+  needsRead?: NeedsRead[];
 }
 
 class StepFail extends Error { constructor(public why: string) { super(why); } }
@@ -56,12 +66,13 @@ export async function runFlow<T>(gw: Ghostwright, name: string, params: Record<s
   // the hosts the flow knows: a repair that goes elsewhere waits for review
   const knownHosts = new Set<string>([...((recipe.meta?.hosts as string[] | undefined) || []), ...recipe.steps.flatMap(x => stepHosts(x, "")), ...(recipe.start_url ? hostsOf(recipe.start_url) : [])]);
   const reviewWhy = new Set<string>();
+  const needsRead: NeedsRead[] = [];
 
   for (let i = 0; i < steps.length; i++) {
     const s = steps[i];
     const t0 = Date.now();
     try {
-      const rep = await runStep(gw, s, sparams, saved, output, steps.slice(0, i + 1).some(usesParams));
+      const rep = await runStep(gw, s, sparams, saved, output, steps.slice(0, i + 1).some(usesParams), o.deferReads ? needsRead : undefined, (recipe.meta?.read_settle as Record<string, { first: number; gap: number }> | undefined)?.[s.id]);
       reports.push({ id: s.id, kind: s.kind, ms: Date.now() - t0, ...rep });
       gw.tracer.write("step", { step: s.id, kind: s.kind, status: "ok", layer: rep.layer, by: rep.by, ms: Date.now() - t0 });
     } catch (e) {
@@ -111,6 +122,11 @@ export async function runFlow<T>(gw: Ghostwright, name: string, params: Record<s
 
   // the whole run must pass before a repair is kept
   const out = coerce(recipe.output, output);
+  // reads left to the caller: the output is partial, and nothing is repaired or promoted
+  if (needsRead.length) {
+    gw.tracer.write("run", { flow: name, status: "needs_read", steps: reports.length });
+    return { output: out as T, version: recipe.version, repaired, steps: reports, meta: gw.end(b), needsRead };
+  }
   const err = validate(recipe.output, out);
   const failedAssert = (recipe.assertions || []).find(a => {
     try { return !evaluate(a.expr, { output: out, saved, params }); } catch { return true; }
@@ -200,7 +216,7 @@ export function shownTokens(s: string): string {
   return s.replace(TOKEN, (_m, kind: string, n: string, field?: string) => `%${kind === "totp" ? "TOTP:" : ""}${n}${field ? ":" + field : ""}%`);
 }
 
-async function runStep(gw: Ghostwright, s: Step, params: Record<string, unknown>, saved: Record<string, unknown>, output: Record<string, unknown>, loose = false): Promise<Omit<StepReport, "id" | "kind" | "ms">> {
+async function runStep(gw: Ghostwright, s: Step, params: Record<string, unknown>, saved: Record<string, unknown>, output: Record<string, unknown>, loose = false, defer?: NeedsRead[], settle?: { first: number; gap: number }): Promise<Omit<StepReport, "id" | "kind" | "ms">> {
   const act = async (a: Action) => {
     const r = await gw.session.act(a);
     // a safety guard said no: the run stops there, it is not repaired another way
@@ -291,8 +307,12 @@ async function runStep(gw: Ghostwright, s: Step, params: Record<string, unknown>
       return { layer: "replay", by: hit.by };
     }
     case "select": {
-      const hit = await find();
-      await act({ action: "select", id: hit.id, option: render(s.value || "", params) });
+      // the select's text is its option list, which holds the recorded choice: the param does not bind it
+      const hit = await find(s.target && { ...s.target, text: undefined, near: s.target.near?.includes("{{") ? undefined : s.target.near });
+      const option = render(s.value || "", params);
+      // already on that option (the default one): choosing it again changes nothing, as with a toggle already set
+      if (gw.session.last?.byId.get(hit.id)?.state?.value === option) return { layer: "replay", by: hit.by };
+      await act({ action: "select", id: hit.id, option });
       return { layer: "replay", by: hit.by };
     }
     case "press":
@@ -350,6 +370,10 @@ async function runStep(gw: Ghostwright, s: Step, params: Record<string, unknown>
       let value: unknown;
       let layer: StepReport["layer"] = "replay";
       if (how.model) {
+        if (!gw.hasModel && defer) {
+          defer.push({ step: s.id, what: s.goal || "the data", schema: s.output_schema || { type: "object" }, view: (await gw.observe()).view });
+          return { layer: "replay", skipped: true };
+        }
         if (!gw.hasModel) throw new FlowError("no_model", `step ${s.id} is an extract that did not compile, so it reads with a model on every run: pass model to Ghostwright.create()`, s.id);
         const sch = await toSchema(s.output_schema || { type: "object" });
         value = (await gw.modelExtract(s.goal || "the data", sch)).value;
@@ -358,12 +382,15 @@ async function runStep(gw: Ghostwright, s: Step, params: Record<string, unknown>
         value = readJSON(saved[s.source!], how);
         layer = "fetch";
       } else if (s.from === "page_json") {
+        await notAtWork(gw);
         const docs = await gw.session.pageJson();
         const d = docs.find(x => x.sel === (s.source || "script#__NEXT_DATA__"));
         if (!d) throw new StepFail("the page JSON is gone");
         value = readJSON(d.json, how);
         layer = "page_json";
       } else {
+        await notAtWork(gw);
+        if (settle && !how.model) await reacted(gw, s, how, settle);
         const read = async () => {
           try { return await readDom(gw.session, how); } catch (e) { if (e instanceof ReadChanged) throw new StepFail(e.message); throw e; }
         };
@@ -400,6 +427,39 @@ async function runStep(gw: Ghostwright, s: Step, params: Record<string, unknown>
     }
   }
   throw new StepFail(`step kind ${s.kind} is not supported by this version`);
+}
+
+/**
+ * A read must not return what the page showed before it finished reacting to the step before: while the
+ * page is at work (a request in flight, a loading indicator) the read waits, up to 30 s, then fails.
+ */
+async function notAtWork(gw: Ghostwright): Promise<void> {
+  const until = Date.now() + 30000;
+  let why = await gw.session.busy();
+  while (why && Date.now() < until) { await new Promise(r => setTimeout(r, 300)); why = await gw.session.busy(); }
+  if (why) throw new StepFail(`the page is still at work after 30 s (${why}): nothing was read, because it could be what was there before the page finished`);
+}
+
+/**
+ * A read of a part of the page that changed after the action before it when it was recorded (a result
+ * that replaces the old one after a delay, a page of rows that fills in) waits until that part has
+ * changed since this run's action and then stayed still for twice the longest pause between the recorded
+ * changes (at least 1 s, at most 5 s). With no change: it waits up to 5 s, or four times the recorded wait
+ * for the first change (at most 30 s), and fails. A part that keeps changing for 30 s fails the same way.
+ * shortcut: rows that arrive further apart than that window are read partly; widen the window if it matters.
+ */
+async function reacted(gw: Ghostwright, s: Step, how: NonNullable<Step["how"]>, st: { first: number; gap: number }): Promise<void> {
+  const act = gw.session.lastAct;
+  if (!act || act.navigated) return; // another document was loaded: what it shows is new
+  const sels = regionsOf(how), win = Math.min(5000, Math.max(1000, Math.round(st.gap * 2)));
+  const now = Date.now(), firstBy = now + Math.min(30000, Math.max(5000, st.first * 4)), until = now + 30000;
+  for (;;) {
+    const m = await gw.session.mutInfo(act.t, sels);
+    if (m.n > 0 && m.quiet >= win) return;
+    if (m.n === 0 && Date.now() >= firstBy) throw new StepFail(`the page did not react to the step before step ${s.id}: nothing changed where it reads in ${Math.round((Date.now() - act.t) / 1000)} s, so what is there could be what was there before`);
+    if (Date.now() >= until) throw new StepFail(`the part of the page that step ${s.id} reads kept changing for 30 s: nothing was read, because it was not finished`);
+    await new Promise(r => setTimeout(r, 250));
+  }
 }
 
 /** What a step did when it was recorded, in a few words, for a repair. */

@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.3.0 (2026-12-23)
+
+`ghostwright mcp`: an MCP server that lets a coding agent (Claude Code, Cursor, Codex) learn a website task once and keep it as a tool. The calling agent is the model, so no model key is needed. See `docs/mcp.md`.
+
+- Tools: `open`, `view`, `do`, `read`, `learn`, `save`, `discard`, `skills`, `result`, and one `skill_<name>` per saved flow (the list is re-sent after a save).
+- `read` takes the answer the agent read, checks it against the page and compiles it to a page read when it can; the result says whether it compiled.
+- A replay that fails returns the step, the reason and the page view, and leaves the browser on that page.
+- A call still running after 50 s (`--reply-ms`) replies with `running: true`; `result` returns the rest.
+- `--secret name=ENV_VAR@https://origin` (repeatable) and `--allow-domain <host>` (repeatable); `ghostwright run` takes `--secret` too. Every option also takes `--option=value`; an unknown option, a `--secret` whose origin is not `http(s)://host[:port]`, or extra words after `list` and `mcp` fail with a message and exit 1.
+- Reads: a top-level list or a plain value compiles (wrapped inside, unwrapped in the skill's output); an empty or one-letter answer is refused (a single digit is fine), an answer whose words are not in the page's full text is refused, and a number must be on the page as a whole number. A compiled read returns the page's own text ("$981.00", "12.5%", "5 kg", "1,234").
+- A compiled read on replay waits while the page is at work (a request in flight, a loading indicator), up to 30 s, then fails. A read of a part of the page that changed after the action before it when recorded also waits for that part to change since the run's action and then stay still for twice the longest recorded pause between changes (1 s to 5 s); with no change the step fails with "the page did not react". Judged by DOM changes, so a page with no loading label and no request is covered; rows that arrive further apart than the window (1 s for a recording made on a fast page) are read partly and the run still says ok; `save` warns about such a read. This is in the replay itself, so `gw.run` has it too.
+- A skill with a read that did not compile returns `status: "needs_read"` (what, schema, view) instead of an error; `save` names those reads. `RunOptions.deferReads` and `RunResult.needsRead` are the library side.
+- A dropdown choice can be a skill input.
+- `--allow-domain`: a listed host is http and https on any port (`host:port` that port only); redirects are refused before the request is sent.
+- A secret is refused for a form that posts to an origin it is not allowed on, and a post carrying it there is blocked; so is a hop of a redirect whose address carries a typed secret to such an origin. `ghostwright run --secret` stores the secret's name in the flow, not the variable's.
+- A long call keeps its reply until `result` reads it; other tools answer `busy` while one runs.
+- The agent is told the secret names (server instructions and the `do` description). Skill names must be a-z, 0-9 and -; `save` warns about a param no step uses; wrong input is refused naming the field.
+- Purchase guard: a button whose own label names a price, soft hyphens and zero-width characters stripped before matching, buy and pay words as the whole label in German, French, Spanish, Italian, Portuguese, Chinese and Japanese, and checkout phrases ("Finalizar compra", "Passer commande", "Kauf abschliessen", "确认付款", "購入を確定"), each with look-alikes that pass ("支付方式", "Finalizar sesión"). It remains a filter on words and context, not a proof.
+- `ghostwright view` of something that is not an address exits 1 with a message.
+- `do()` records a step while a flow is recording (by element id) and takes `%param%` in typed text.
+- `SKILL.md` ships in the package: the command line for agents without MCP.
+- Canvas apps that offer an accessibility placeholder (`flt-semantics-placeholder`) and almost no other controls: the view switches it on once per document and lists the controls. Experimental: tested on an imitation page only, not yet on a live app.
+- New tests, no code change needed: pages that redefine built-in functions, pages that never go quiet (a clock, a countdown, polling), and clicks on targets under headers, banners and overlays.
+- The vendored flow format is in step with Browsa's again.
+- Tests: the Windows-only failures of 0.2.x (CRLF in two docs checks, Unix file modes in two security tests) no longer fail there.
+
 ## 0.2.0 (2026-11-21)
 
 What the 0.1 benchmark found, fixed, with regression tests (`test/e2e/v02*.test.ts`, `test/unit/v02.test.ts`). The benchmark itself (task set, harness, results) is now in this repository: `bench/suite/`.

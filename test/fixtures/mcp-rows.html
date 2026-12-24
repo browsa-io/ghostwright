@@ -1,0 +1,18 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Shop</title></head>
+<body style="font-family:sans-serif;margin:20px">
+<h1>Shop</h1>
+<label>Query <input id="q" type="text"></label> <button id="go" onclick="go()">Search</button>
+<p id="stt">Ready</p>
+<ul id="res"><li>Red mug</li><li>Red scarf</li><li>Green bowl</li><li>Green tea</li><li>Blue vase</li></ul>
+<script>
+const I = ["Red mug", "Red scarf", "Green bowl", "Green tea", "Blue vase"], D = __DELAY__;
+function go() {
+  const m = I.filter(i => i.toLowerCase().includes(q.value.toLowerCase()));
+  res.innerHTML = "";
+  stt.textContent = "Query sent";
+  let k = 0;
+  (function next() { if (k >= m.length) return; setTimeout(() => { res.insertAdjacentHTML("beforeend", "<li>" + m[k++] + "</li>"); next(); }, Math.round(D / m.length)); })();
+}
+</script>
+</body></html>

@@ -623,13 +623,16 @@
       const holders = v => {
         const want = val(v);
         if (!want) return [];
-        const hits = [];
+        const hits = [], loose = [];
         for (const el of document.body.querySelectorAll('*')) {
           if (/^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE)$/.test(el.tagName)) continue;
           const t = textOf(el).toLowerCase();
-          if (holds(t, v) || (typeof v === 'number' && t.includes(want))) hits.push(el);
+          if (holds(t, v)) hits.push(el);
+          else if (typeof v === 'number' && t.includes(want)) loose.push(el);
         }
-        return hits.filter(h => !hits.some(o => o !== h && h.contains(o)));
+        // a number is looked for as a cell of its own first ("4" is the cell "4", not the 4 in "$40.00")
+        const use = hits.length ? hits : loose;
+        return use.filter(h => !use.some(o => o !== h && h.contains(o)));
       };
       const linkHolder = (v, near) => {
         const all = qa(document, 'a[href]').filter(a => a.href === v || a.getAttribute('href') === v);

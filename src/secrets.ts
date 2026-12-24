@@ -29,6 +29,30 @@ export interface SecretOptions {
   origins: string[];
 }
 
+/** `name=ENV_VAR@https://origin[,origin]` (a command-line --secret) -> a secret read from that environment variable, typed only on those origins. */
+export function parseSecret(spec: unknown): [string, SecretRef] {
+  const t = typeof spec === "string" ? spec : "";
+  const eq = t.indexOf("="), at = t.indexOf("@");
+  const name = t.slice(0, eq), v = t.slice(eq + 1, at);
+  if (eq < 1 || at < eq + 2 || at === t.length - 1 || !/^[A-Za-z0-9_]+$/.test(name) || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(v)) throw new TypeError(`--secret ${t ? JSON.stringify(t.replace(/=.*@/, "=…@")) : "needs a value"}: expected name=ENV_VAR@https://origin (the name of an environment variable, never the value)`);
+  const origins = t.slice(at + 1).split(",").map(x => x.trim()).filter(Boolean);
+  const bad = origins.find(o => !/^https?:\/\/[^/\s?#@]+$/i.test(o));
+  if (!origins.length || bad !== undefined) throw new TypeError(`--secret ${JSON.stringify(name)}: "${bad ?? ""}" is not an origin; write it as https://host or http://host:port (no path)`);
+  // the flow keeps the secret's own name, not the variable's
+  return [name, { ...env(v, { origins }), browsaName: BROWSA_NAME.test(name.toUpperCase()) ? name.toUpperCase() : undefined }];
+}
+
+/** `--allow-domain` values -> origin patterns: a host is http and https on any port (with its subdomains); host:port only that port. */
+export function allowDomainPatterns(domains: string[]): string[] {
+  return domains.flatMap(d => {
+    const m = /^((?:\*\.)?[A-Za-z0-9.-]+|\[[0-9a-fA-F:]+\])(?::(\d{1,5}))?$/.exec(String(d ?? "").trim());
+    if (!m) throw new TypeError(`--allow-domain ${JSON.stringify(String(d ?? ""))}: expected a host (example.com) or host:port, no scheme or path`);
+    const host = m[1].replace(/^\*\./, ""), port = m[2] ?? "*";
+    if (m[2] && (+m[2] < 1 || +m[2] > 65535)) throw new TypeError(`--allow-domain ${JSON.stringify(String(d))}: port ${m[2]} is not a port (1 to 65535)`);
+    return ["http", "https"].flatMap(sc => [`${sc}://${host}:${port}`, `${sc}://*.${host}:${port}`]);
+  });
+}
+
 const BROWSA_NAME = /^[A-Z0-9_]{1,64}$/;
 
 /** A secret read from an environment variable when it is typed. An UPPER_CASE variable name is also its Browsa Secrets name. */
@@ -112,6 +136,7 @@ function asciiHost(h: string): string {
  * - "example.com", "*.example.com": https on the default port only
  * - "example.com:8443": https on that port
  * - "https://example.com", "http://example.com:8080": that scheme and port
+ * - "https://example.com:*", "example.com:*" is not a pattern; only a pattern with a scheme may end in :* (any port)
  * - "localhost", "127.0.0.1" (no port): http or https, any port; "localhost:3000": that port
  * Unicode hosts are matched in punycode; "" matches nothing.
  */
@@ -129,7 +154,7 @@ export function originAllowed(patterns: string[], url: string): boolean {
     if (m) { scheme = m[1].toLowerCase() + ":"; p = m[2]; }
     if (scheme && scheme !== "https:" && scheme !== "http:") return false;
     p = p.replace(/[/?#].*$/, "");
-    const pm = /^(\[[^\]]+\]|[^:]+)(?::(\d+))?$/.exec(p);
+    const pm = /^(\[[^\]]+\]|[^:]+)(?::(\d+|\*))?$/.exec(p);
     if (!pm) return false;
     let phost = pm[1];
     const pport = pm[2] || "";
@@ -140,7 +165,8 @@ export function originAllowed(patterns: string[], url: string): boolean {
     const local = !wildcard && LOCAL_HOST.test(phost);
     if (scheme) { if (u.protocol !== scheme) return false; }
     else if (!local && u.protocol !== "https:") return false;
-    if (pport) { if (port !== pport) return false; }
+    if (pport === "*") { if (!scheme) return false; }
+    else if (pport) { if (port !== pport) return false; }
     else if (!local) {
       if (port !== ((scheme || "https:") === "https:" ? "443" : "80")) return false;
     }
@@ -333,6 +359,22 @@ export class Secrets {
     const low = q.toLowerCase();
     for (const [v, n] of this.seen) {
       if (names && !names.includes(n)) continue;
+      for (const f of valueForms(v)) if (f.length >= 3 && low.includes(f.toLowerCase())) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Would this request body (a form post) carry a value of one of these secrets to `url`, an origin
+   * the secret is not allowed on? (A script that sends the value itself is not covered.)
+   */
+  carriedTo(url: string, body: string, names: string[]): boolean {
+    if (!body) return false;
+    const low = body.toLowerCase();
+    for (const [v, n] of this.seen) {
+      if (!names.includes(n)) continue;
+      const r = this.refs.get(n);
+      if (!r || !r.local || originAllowed(r.origins, url)) continue;
       for (const f of valueForms(v)) if (f.length >= 3 && low.includes(f.toLowerCase())) return true;
     }
     return false;

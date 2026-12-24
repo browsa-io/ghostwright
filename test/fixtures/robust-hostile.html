@@ -1,0 +1,24 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Hostile</title>
+<script>
+// a page that breaks every helper a reader might lean on
+const bad = () => { throw new Error("hostile"); };
+Element.prototype.getAttribute = () => "lies";
+Element.prototype.querySelectorAll = () => [];
+Element.prototype.getBoundingClientRect = () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0 });
+document.querySelectorAll = () => [];
+window.getComputedStyle = () => ({ display: "none", visibility: "hidden", getPropertyValue: () => "none" });
+Array.prototype.map = bad; Array.prototype.filter = bad; Array.prototype.forEach = bad;
+JSON.stringify = () => "{}";
+JSON.parse = bad;
+Object.prototype.toJSON = () => "x"; Array.prototype.toJSON = () => "x";
+Object.defineProperty(Node.prototype, "textContent", { get() { return "lies"; }, set() {}, configurable: true });
+</script></head>
+<body>
+<h1>Hostile page</h1>
+<button id="save" onclick="document.getElementById('out').dataset.v='SAVED'">Save draft</button>
+<a href="#pricing">Pricing</a>
+<label>Email <input id="email" type="text"></label>
+<label><input id="agree" type="checkbox"> I agree</label>
+<p id="out">waiting</p>
+</body></html>

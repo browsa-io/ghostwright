@@ -1,0 +1,15 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Shop</title></head>
+<body style="font-family:sans-serif;margin:20px">
+<h1>Catalog</h1>
+<p>Page <span id="pn">1</span></p>
+<ul id="res"></ul>
+<button id="nx" onclick="nx()">Next</button> <span id="stt"></span>
+<script>
+const D = __DELAY__;
+let p = 1;
+const draw = () => { pn.textContent = p; res.innerHTML = [0, 1, 2].map(i => "<li>Item " + String(p * 10 + i) + "</li>").join(""); };
+draw();
+function nx() { stt.textContent = "requested"; setTimeout(() => { p++; draw(); }, D); }
+</script>
+</body></html>

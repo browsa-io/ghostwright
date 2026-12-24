@@ -36,6 +36,10 @@ await flow.save();
 const run = await gw.run("books", { category: "Poetry" });   // replay: run.meta.modelCalls is 0
 ```
 
+## Use it from a coding agent (MCP, no model key)
+
+`npx -y ghostwright mcp` is an MCP server. Your coding agent does a web task once through small tools (`open`, `view`, `do`, `read`), Ghostwright records it, and from then on it is one typed tool, `skill_<name>`, that replays with no model calls. Setup and a worked example: [docs/mcp.md](docs/mcp.md).
+
 ## Why
 
 - **Replay with 0 model calls, for flows whose extracts compile.** Actions always replay without a model, on new inputs too. An extract does when it compiles to a page read (one object of plain values, a list of such objects (each may hold one more list of such objects), or a list of plain values, read from the main page (not from inside a frame)); `meta.layer` and a warning from `flow.save()` say when one does not. When a site changes, the broken step is repaired with the model and kept only after the whole flow passes, or held as a draft for your review.
@@ -317,7 +321,7 @@ Dropdowns: a native `<select>` is chosen with the keyboard; for a custom one, wh
 ## Safety
 
 - **Purchases**: refused below the model (whoever chose the action: a model, `do()`, or a replayed flow) unless `allowPurchases: true`. It is a filter on words and context, tested on the cases in `test/e2e/v02-guard.test.ts` and `test/e2e/held-guard.test.ts`, not a proof.
-  - *Always refused*: labels that only commit money, as whole words: "Place your order", "Buy now", "Pay now", "Pay €12,50", "Complete purchase", "Charge my card", "Donate", "Place bid" (English, including the EU "Order with obligation to pay", and German, French, Spanish, Italian, Portuguese, Dutch, Polish, Swedish, Turkish, Russian, Chinese, Japanese, Korean); a bare "Checkout", "Order", "Pay" or "Buy" on a submit button; any submit of a form with card fields (cc-number, cvc, expiry); an unlabelled submit of an order or payment form.
+  - *Always refused*: labels that only commit money, as whole words: "Place your order", "Buy now", "Pay now", "Pay €12,50", "Complete purchase", "Charge my card", "Donate", "Place bid" (English, including the EU "Order with obligation to pay", and common phrases in German, French, Spanish, Italian, Portuguese, Chinese and Japanese; other languages only in part); a bare "Checkout", "Order", "Pay" or "Buy" on a submit button; any submit of a form with card fields (cc-number, cvc, expiry); an unlabelled submit of an order or payment form.
   - *Refused only where money is in play*: "Buy", "Purchase", "Pay", "Order", "Checkout" on any clickable, "Subscribe", "Confirm", "Book now", "Complete booking", "Reserve", "Reserve my place", "Send payment", "Authorize $40", "Tip $5", "Top up", "Join now", "Upgrade", "Renew", "Get it today", a free trial. Money is in play when a price or total (also written `25,00 €`) stands in the control's label, its form or its own card, anywhere on a small page (up to about 1,500 characters of text), when the form has card fields, or on a checkout, cart, payment, billing or pricing address.
   - *Refused where the page says the card is charged now*: a generic submit ("Continue", "Confirm", "Submit", "Next") in a form, or on a small page, that states an amount "will be charged", "is taken from your card", "billed today" or "due today"; and Enter in a form that has no submit button and states a price.
   - *Never refused*: a field you type into ("Confirm password"), a checkbox or radio button ("Pay with card", a newsletter box), "Add to cart", "Proceed to checkout", "Book a demo", "Order by date", "Order history", "Booking history", "Payment history", "Donated items", "Tip of the day", "Top up history", "Join our newsletter", "Authorize app access", "Upgrade your browser", a newsletter "Subscribe", an appointment "Confirm" on a page with no price, a "Continue" where the page says the card is not charged.
@@ -440,7 +444,7 @@ await gw.unpush("travel-books");                       // deletes its robot and 
 - `agent()` is here, in `dom` and `hybrid` modes, and its runs can be saved as flows.
 - Attaching to a browser needs no extension: anything with a CDP endpoint works.
 
-## Limits of 0.2
+## Limits of 0.3
 
 - TypeScript only; the Python client comes next.
 - `agent()` has no coordinate-only mode for computer-use models yet.
@@ -456,6 +460,7 @@ await gw.unpush("travel-books");                       // deletes its robot and 
 - After an action, a request that is still running after 2.5 s is no longer waited for (`settle: { longLived: 2500 }`). An `extract()` that then reads nothing waits up to 15 s and reads once more when the page was at work when its view was taken (a request in flight, "Running…", a spinner), is at work now, or shows something else than when its view was taken (`extract(..., { waitMs })`, 0 turns it off). A page whose text keeps changing on its own (a clock) can cost one more model call for an empty answer. An `act()` on something that has not arrived yet can still fail: call `gw.waitForReady()` first, or raise `settle.longLived`.
 - `act()`'s `ok` rests on the model's judgment that nothing is left to do. When its reason for "nothing left" says the work is not finished ("still processing", "not enabled yet"), Ghostwright waits for the page and asks once more; a second "not yet" is `ok: false`. An instruction with several parts that the model calls done after the first is still possible.
 - The effect check knows that an action did something, not that it acted on the element the instruction meant. When the model picks the wrong link (seen once in the benchmark, while the model provider was slow and failing), the act is reported done, and a flow recorded that way replays the mistake. Check a result that matters (`check()`, an extract, an assertion in the flow) before saving the flow.
+- A list behind infinite scroll is read only as far as the recording scrolled; `flow.save()` (and the MCP `save`) warns when a scroll step comes before a list read.
 - Extracts inside frames, lists nested deeper than one level, and slotted shadow DOM content do not compile, so they ask the model on every run. Sortable table headers that are plain text with a script listener are not listed as elements to click.
 - Types: `require("ghostwright")` type-checks under `module: nodenext` (TypeScript 5.8 or newer); under `module: node16` with `skipLibCheck: false` the CommonJS declaration file reports TS1479.
 - A secret the instruction names can still be steered by a page into another field on an allowed origin (a comment box that is posted): the origin check holds, the choice of field is the model's. Keep `origins` narrow and name secrets only in instructions that need them.

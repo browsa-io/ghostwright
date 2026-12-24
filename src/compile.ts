@@ -246,6 +246,14 @@ export function nestRows(value: unknown, nested: NonNullable<NonNullable<Step["h
 export class ReadChanged extends Error {}
 
 /** Reads the page the way a compiled extract says: selectors, column headers checked, patterns, nested lists. */
+/** The parts of the page a compiled read looks at: its rows' selector and its fields' (without the @attribute). */
+export function regionsOf(how: NonNullable<Step["how"]>): string[] {
+  const out = new Set<string>();
+  if (how.css) out.add(how.css);
+  for (const f of Object.values(how.fields || {})) { const i = f.lastIndexOf("@"); const sel = (i >= 0 && !f.slice(i).includes("]") ? f.slice(0, i) : f).trim(); if (sel && sel !== ".") out.add(sel); }
+  return [...out];
+}
+
 export async function readDom(session: PageSession, how: NonNullable<Step["how"]>): Promise<unknown> {
   let v = await session.domExtract({ css: how.css ?? null, fields: how.fields, limit: how.limit, headers: how.headers, nested: how.nested });
   if (v && typeof v === "object" && !Array.isArray(v) && typeof (v as any).__changed === "string") throw new ReadChanged((v as any).__changed);

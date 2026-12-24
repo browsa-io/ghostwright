@@ -360,6 +360,30 @@
     return best;
   }
 
+  // ---- reads after an action: what changed, where, and when --------------
+  // (kept apart from the settle observer below, which is reset on every action)
+  const mut = [];
+  try {
+    new MutationObserver(recs => {
+      const now = Date.now();
+      for (const r of recs) { if (mut.length >= 400) mut.shift(); mut.push([now, r.target]); }
+    }).observe(document, { subtree: true, childList: true, characterData: true });
+  } catch (e) {}
+  // changes since a time to the parts of the page matching sels (all of it when none match): how many, the
+  // longest pause between two of them, the wait for the first, and the time since the last
+  const mutInfo = (since, sels) => {
+    const roots = [];
+    for (const s of sels || []) { try { for (const e of document.querySelectorAll(s)) roots.push(e); } catch (e) {} }
+    const inside = n => !roots.length || roots.some(r => r.contains(n) || n.contains(r));
+    let n = 0, first = 0, gap = 0, last = since;
+    for (const [t, x] of mut) {
+      if (t < since || !inside(x)) continue;
+      if (!n) first = t - since; else gap = Math.max(gap, t - last);
+      last = t; n++;
+    }
+    return JSON.stringify({ n, first, gap, quiet: Date.now() - last });
+  };
+
   // ---- settle support -----------------------------------------------------
   let lastMut = 0, mutN = 0, lastShift = 0, idleCnt = null, recent = [], churn = new Map();
   const noisy = new WeakSet(), strikes = new WeakMap(), watched = new WeakSet();
@@ -1098,6 +1122,13 @@
       if (composedContains(hit, tg)) return JSON.stringify({ ok: false, miss: true });
       return JSON.stringify({ ok: false, by: describe(hit) });
     },
+    // canvas apps (Flutter web): the hidden placeholder that switches their accessibility tree on
+    semantics() {
+      const p = document.querySelector('flt-semantics-placeholder');
+      if (!p) return 0;
+      p.click();
+      return 1;
+    },
     // settle support
     q() {
       const now = performance.now();
@@ -1130,6 +1161,7 @@
     // the cap was hit: what is still changing is noise next time
     capNoisy() { const now = performance.now(); let n = 0; for (const x of recent) if (now - x[0] < 600) { noisy.add(x[1]); n++; } return n; },
     text() { return document.body ? document.body.innerText : ''; },
+    mutInfo,
   };
   return 0;
 })()

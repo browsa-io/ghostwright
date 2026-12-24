@@ -1,0 +1,20 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Slow shop</title></head>
+<body style="font-family:sans-serif;margin:20px">
+<h1>Slow shop</h1>
+<label>Search <input type="text" id="q"></label>
+<button id="go" onclick="go()">Search</button>
+<ul id="res"><li class="hit"><span class="n">Red mug</span> <span class="p">$12.50</span></li><li class="hit"><span class="n">Green bowl</span> <span class="p">$18.25</span></li><li class="hit"><span class="n">Green tea</span> <span class="p">$7.75</span></li></ul>
+<p id="st"></p>
+<script>
+  const I = [["Red mug", "$12.50"], ["Green bowl", "$18.25"], ["Green tea", "$7.75"]];
+  function go() {
+    document.getElementById("st").textContent = "Loading";
+    setTimeout(() => {
+      const v = document.getElementById("q").value.toLowerCase();
+      document.getElementById("res").innerHTML = I.filter(i => i[0].toLowerCase().includes(v)).map(i => '<li class="hit"><span class="n">' + i[0] + '</span> <span class="p">' + i[1] + '</span></li>').join("");
+      document.getElementById("st").textContent = "";
+    }, __DELAY__);
+  }
+</script>
+</body></html>
