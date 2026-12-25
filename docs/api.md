@@ -794,6 +794,8 @@ US dollars per million tokens.
 | `deferReads?: boolean \| undefined` | A read that did not compile needs a model. With none, do not fail: run on and list it in `needsRead` for the caller to read (the MCP server, where the calling agent is the model). |
 | `downloadDir?: string \| undefined` | where steps that download save their files (default: <store>/downloads/<flow>/) |
 | `downloadTimeoutMs?: number \| undefined` | the longest to wait for a download to finish once its step has run (default 60000 ms); a slower one fails the step |
+| `report?: string \| undefined` | write a self-contained HTML report of this run to this file (a failed run too); `RunResult.report` is its absolute path |
+| `reportShots?: boolean \| undefined` | with `report`: a small JPEG of the page after each step (costs replay time, see docs/record-replay.md); none at all in a run that has a declared secret |
 
 ### RunResult
 
@@ -810,6 +812,8 @@ US dollars per million tokens.
 | `meta: Meta` |  |
 | `needsRead?: NeedsRead[] \| undefined` | with `deferReads`: the reads left to the caller; `output` lacks them |
 | `downloads?: DownloadedFile[] \| undefined` | the files the flow's download steps saved, in order (absent when none) |
+| `report?: string \| undefined` | with `report`: where the report was written (absolute); absent when it was not (see `reportError`) |
+| `reportError?: string \| undefined` | with `report`, when it could not be written: why (the run itself is not affected; a failed run's error carries the same field) |
 
 ### SecretOptions
 

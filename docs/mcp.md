@@ -45,6 +45,7 @@ Options:
 | `--headed` | show the browser (default: headless) |
 | `--secret name=ENV_VAR@https://origin` | repeatable. The value is read from that environment variable, typed only on that origin, and never shown |
 | `--allow-domain <host>` | repeatable. Pages may go only to these hosts and their subdomains: a bare `example.com` allows http and https on any port; `example.com:8080` allows that port only (either scheme). Page and frame navigations are refused before any request leaves, redirects included; a refused link goes back. Requests a page's own scripts make (fetch, XHR, images, beacons, WebSockets, service workers) are NOT filtered. Not given: no limit |
+| `--reports <dir>` | write one HTML run report per skill call into this folder (a failed call too); the result carries its path as `report` (or why it was not written as `report_error`); file names hold the process id. `--report-shots` adds a small screenshot per step (slower); with any `--secret` it takes none (a picture cannot be checked for a secret), the reports say so and the server logs it on stderr at startup. `mcp install` carries both. See [Run report](record-replay.md#run-report) |
 | `--downloads <dir>` | where skills that download save their files (default `<store>/downloads/<skill>/`) |
 | `--allow-upload-outside-cwd` | let `do` upload, and skills upload, files from outside the folder the server runs in (default: refused, with the reason) |
 | `--reply-ms <n>` | answer a call still running after n ms (default 50000; a whole number, 100 or more) |

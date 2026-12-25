@@ -3,6 +3,7 @@
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { join, resolve } from "node:path";
 import { local } from "./browser.js";
 import { GhostwrightError } from "./errors.js";
 import { Flow, Ghostwright } from "./ghostwright.js";
@@ -25,6 +26,10 @@ export interface McpOptions {
   downloads?: string;
   /** let `do` upload files from outside the working folder (default: refused) */
   allowUploadOutsideCwd?: boolean;
+  /** write one HTML report per skill call into this folder; the result carries its path as `report` */
+  reports?: string;
+  /** with `reports`: a small screenshot per step (slower) */
+  reportShots?: boolean;
 }
 
 const PARAM_TYPES = new Set(["string", "number", "boolean"]);
@@ -109,6 +114,7 @@ export async function runMcp(o: McpOptions = {}): Promise<void> {
   const names = Object.keys(secrets);
   const secretNote = names.length ? `Secrets (names only; the values are never shown): ${names.map(n => `%${n}%`).join(", ")}. Type one with do(type, text: "%${names[0]}%"); it is typed only on its own origin.` : "No secrets are configured.";
   const warned: string[] = [];
+  if (o.reports && o.reportShots && names.length) console.error("ghostwright: --report-shots takes no screenshots while --secret is set (a picture cannot be checked for a secret); the reports say so");
   let gw: Ghostwright | null = null;
   let flow: Flow | null = null;
   let desc = "";
@@ -207,12 +213,16 @@ export async function runMcp(o: McpOptions = {}): Promise<void> {
     throw new GhostwrightError("unknown_tool", `no tool ${name}`);
   }
 
+  let reportN = 0;
   async function skill(g: Ghostwright, name: string, args: Record<string, unknown>): Promise<Result> {
     if (g.recorder) throw new GhostwrightError("flow_open", `still recording "${g.recorder.name}": save or discard it first`);
+    const report = o.reports ? resolve(join(o.reports, `${name}-${new Date().toISOString().replace(/[:.]/g, "-")}-${process.pid}-${++reportN}.html`)) : undefined;
+    // where the report is, or why it was not written (never a path that is not there)
+    const rep = (x: { report?: string; reportError?: string }) => (x.report ? { report: x.report } : x.reportError ? { report_error: x.reportError } : {});
     try {
-      const r = await g.run(name, args, { deferReads: true, downloadDir: o.downloads });
+      const r = await g.run(name, args, { deferReads: true, downloadDir: o.downloads, report, reportShots: o.reportShots });
       const recipe = g.store.load(name)!;
-      const base = { output: unwrap(recipe, r.output), version: r.version, steps: r.steps, modelCalls: r.meta.modelCalls, ms: r.meta.ms, ...(r.downloads?.length ? { downloads: r.downloads } : {}) };
+      const base = { ...rep(r), output: unwrap(recipe, r.output), version: r.version, steps: r.steps, modelCalls: r.meta.modelCalls, ms: r.meta.ms, ...(r.downloads?.length ? { downloads: r.downloads } : {}) };
       // not an error: the steps ran; what is left is for the caller to read
       if (r.needsRead?.length) return text(g, { ok: false, status: "needs_read", note: "the steps ran; read what needs_read lists from its view, answering by its schema (the output below lacks it)", needs_read: r.needsRead, ...base });
       return text(g, { ok: true, ...base });
@@ -220,7 +230,7 @@ export async function runMcp(o: McpOptions = {}): Promise<void> {
       // no hidden success: which step, why, and where the browser is; it stays there so the host can finish and re-record
       const f = e as GhostwrightError & { step?: string };
       if (!(f instanceof GhostwrightError) || f.code === "not_found" || f.code === "params_invalid" || f.code.startsWith("secret_")) throw e;
-      return text(g, { ok: false, code: f.code, step: f.step, reason: f.message, view: await pageView(g).catch(() => "") }, true);
+      return text(g, { ok: false, code: f.code, step: f.step, reason: f.message, ...rep(f as object), view: await pageView(g).catch(() => "") }, true);
     }
   }
 

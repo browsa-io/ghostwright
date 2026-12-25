@@ -1,6 +1,6 @@
 {
   "name": "ghostwright",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "mcpName": "io.browsa/ghostwright",
   "description": "Browser agents you run more than once. Record a flow once with any model; replays check every step and need no model when the flow's extracts compile to page reads.",
   "license": "MIT",

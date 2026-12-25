@@ -386,6 +386,10 @@ await gw.act("type %password% into the password field");
 - `browsaSecret("NAME")` is a secret kept in Browsa Secrets. Its value never leaves Browsa: flows that type it run on Browsa; pass `local:` to type it on this machine too. `totp: true` makes a 6-digit RFC 6238 code from the seed at the keystroke.
 - Plain values go in `params` or `variables`: the model sees them, and the recipe stores `{{name}}` so the next run can use another value.
 
+## Run report
+
+See in a minute why a replay passed or failed: `gw.run("flow", params, { report: "run.html" })` or `ghostwright run flow --report run.html` writes one HTML file (dark, no script, no network, opens from disk, readable on a phone) with the inputs (secrets by name only), the outcome or error, time, model calls and cost, downloads, and one row per step: what it targeted, the value typed or chosen, ok / repaired by the model / failed, its time, a read's result (long lists cut with a count), and for a failed step the full reason and the page it was on. A failed run writes its report too. `reportShots: true` / `--report-shots` adds a small screenshot after each step (about 10 to 35 ms a step in our measurements; off by default), and none at all in a run that has a declared secret (a picture cannot be checked for one). Limits: a secret that is also part of ordinary words is replaced inside them (case-insensitive), and one the page splits across several elements is not recognised in the page text. `ghostwright mcp --reports <dir>` writes one per skill call and returns its path as `report`. Details: [docs/record-replay.md](docs/record-replay.md#run-report).
+
 ## Cost, usage, traces
 
 - Every call returns `meta: { modelCalls, inputTokens, outputTokens, usd, ms }`; `gw.usage()` adds them up and `gw.metrics()` lists every model call.

@@ -2,8 +2,8 @@
 // acts, and checks the effect. A step that breaks is repaired with one model
 // call; the repaired recipe becomes the active version only after the whole
 // run passed (output valid, assertions true).
-import { accessSync, constants, mkdirSync, realpathSync, existsSync, statSync } from "node:fs";
-import { basename, join, resolve, sep } from "node:path";
+import { accessSync, constants, mkdirSync, realpathSync, existsSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import type { Download } from "playwright-core";
 import { compileExtract, readDom, ReadChanged, readJSON, regionsOf } from "./compile.js";
 import type { Action, Target } from "./engine/session.js";
@@ -13,6 +13,7 @@ import * as P from "./model/prompts.js";
 import { evaluate, identifiers, pathMatches, readLeaves, render, type Recipe, type Step } from "./recipe.js";
 import { coerce, toSchema, validate } from "./schema.js";
 import { originAllowed, SecretNotAllowedError, TOKEN } from "./secrets.js";
+import { buildReport, scrubReport, writeReport, type ReportStep } from "./report.js";
 
 export interface RunOptions {
   /** repair broken steps with the model (default: the recipe's repair mode, "auto") */
@@ -28,6 +29,10 @@ export interface RunOptions {
   downloadDir?: string;
   /** the longest to wait for a download to finish once its step has run (default 60000 ms); a slower one fails the step */
   downloadTimeoutMs?: number;
+  /** write a self-contained HTML report of this run to this file (a failed run too); `RunResult.report` is its absolute path */
+  report?: string;
+  /** with `report`: a small JPEG of the page after each step (costs replay time, see docs/record-replay.md); none at all in a run that has a declared secret */
+  reportShots?: boolean;
 }
 
 /** A file a step downloaded in a run. */
@@ -61,6 +66,10 @@ export interface RunResult<T = any> {
   needsRead?: NeedsRead[];
   /** the files the flow's download steps saved, in order (absent when none) */
   downloads?: DownloadedFile[];
+  /** with `report`: where the report was written (absolute); absent when it was not (see `reportError`) */
+  report?: string;
+  /** with `report`, when it could not be written: why (the run itself is not affected; a failed run's error carries the same field) */
+  reportError?: string;
 }
 
 class StepFail extends Error { constructor(public why: string) { super(why); } }
@@ -68,6 +77,56 @@ class StepFail extends Error { constructor(public why: string) { super(why); } }
 class NeedsReview { constructor(public steps: Step[], public why: string) {} }
 
 export async function runFlow<T>(gw: Ghostwright, name: string, params: Record<string, unknown>, o: RunOptions): Promise<RunResult<T>> {
+  if (!o.report) return runFlowInner<T>(gw, name, params, o);
+  const trail: ReportStep[] = [], saved: DownloadedFile[] = [], b = gw.begin(), file = resolve(o.report);
+  let r: RunResult<T> | undefined, err: GhostwrightError | undefined, thrown: unknown;
+  try { r = await runFlowInner<T>(gw, name, params, o, trail, saved); return r; }
+  catch (e) { thrown = e; err = e instanceof GhostwrightError ? e : new GhostwrightError("error", String((e as Error)?.message ?? e)); throw e; }
+  finally {
+    let why: string | undefined;
+    try {
+      const m = r?.meta ?? gw.end(b);
+      // every text is scrubbed as a value, then escaped by the builder: never a replace over the built HTML
+      const html = buildReport(scrubReport({ flow: name, version: r?.version ?? gw.store.load(name)?.version, inputs: params, secretNames: gw.secrets.names(), error: err && { code: err.code, message: err.message, step: (err as { step?: string }).step }, ms: m.ms, modelCalls: m.modelCalls, usd: m.usd, downloads: saved.map(d => ({ name: d.name, size: d.size })), steps: trail, ...(o.reportShots && NO_SHOTS_SECRETS(gw) ? { noShots: NO_SHOTS } : {}) }, t => gw.secrets.scrub(t)));
+      why = writeReport(file, html);
+    } catch (e) { why = (e as Error).message; }
+    if (why) gw.tracer.write("warning", { flow: name, message: `the report was not written: ${why}` });
+    const target = (r ?? thrown) as { report?: string; reportError?: string } | undefined;
+    if (target && typeof target === "object") { if (why) target.reportError = why; else target.report = file; }
+  }
+}
+
+/** One step for the report: what it targeted, its value (a secret as %NAME%), and the page after it (a failed step: the page it was on). */
+const NO_SHOTS = "no screenshots: this run has secrets";
+const NO_SHOTS_SECRETS = (gw: Ghostwright) => gw.secrets.names().length > 0;
+
+async function describe(gw: Ghostwright, s: Step, params: Record<string, unknown>, status: ReportStep["status"], x: Partial<ReportStep>, shots?: true | string): Promise<ReportStep> {
+  const safe = <T,>(f: () => T): T | undefined => { try { return f(); } catch { return undefined; } };
+  // the text with params filled in and a secret as %name% exactly as declared (a one-time code says so)
+  const typed = () => {
+    let out = "", last = 0;
+    const text = s.text || "";
+    for (const m of text.matchAll(TOKEN)) {
+      const local = gw.secrets.nameOfToken(m[1], m[2], m[3]);
+      out += render(text.slice(last, m.index), params) + (local ? `%${local}${m[3] ? ":" + m[3] : ""}%${m[1] === "totp" ? " (one-time code)" : ""}` : shownTokens(m[0]));
+      last = m.index! + m[0].length;
+    }
+    return out + render(text.slice(last), params);
+  };
+  const value = s.kind === "type" ? (s.upload ? safe(() => render(s.text || "", params)) : safe(typed) ?? shownTokens(s.text || ""))
+    : s.kind === "select" ? safe(() => render(s.value || "", params))
+    : s.kind === "navigate" || s.kind === "fetch" ? safe(() => renderUrl(s.url || "", params, gw))
+    : s.kind === "press" ? s.keys : s.kind === "scroll" ? s.value : s.kind === "wait" ? s.for?.text : undefined;
+  const addr = s.kind === "navigate" || s.kind === "fetch";
+  const name = safe(() => render((s.kind === "extract" ? s.goal : s.target?.name || s.target?.text || s.goal) || s.target?.css || "", params)) || (addr ? value : undefined) || s.id;
+  let shot: string | undefined, page: string | undefined;
+  if (typeof shots === "string") x = { ...x, noShot: shots };
+  else if (shots) shot = await gw.page.screenshot({ type: "jpeg", quality: 40 }).then(b => b.toString("base64"), () => undefined);
+  if (status === "failed" && !gw.session.secretOnScreen) page = `${gw.session.currentURL}\n${await gw.page.title().catch(() => "")}\n\n${await gw.observe().then(v => v.view.slice(0, 2500), () => "")}`;
+  return { id: s.id, kind: s.upload ? "upload" : s.kind, name, value: addr ? undefined : value, status, ms: 0, ...x, ...(shot ? { shot } : {}), ...(page ? { page } : {}) };
+}
+
+async function runFlowInner<T>(gw: Ghostwright, name: string, params: Record<string, unknown>, o: RunOptions, trail?: ReportStep[], got?: DownloadedFile[]): Promise<RunResult<T>> {
   const b = gw.begin();
   const recipe = gw.store.load(name);
   if (!recipe) throw new FlowError("not_found", `no saved flow "${name}" in ${gw.store.dir}`);
@@ -88,12 +147,14 @@ export async function runFlow<T>(gw: Ghostwright, name: string, params: Record<s
   const knownHosts = new Set<string>([...((recipe.meta?.hosts as string[] | undefined) || []), ...recipe.steps.flatMap(x => stepHosts(x, "")), ...(recipe.start_url ? hostsOf(recipe.start_url) : [])]);
   const reviewWhy = new Set<string>();
   const needsRead: NeedsRead[] = [];
-  const downloads: DownloadedFile[] = [];
+  const downloads: DownloadedFile[] = got ?? [];
+  // a picture cannot be checked for a secret (an iframe, a canvas, a shadow tree): a run with any declared secret takes none
+  const shots = (): true | string | undefined => (!o.reportShots ? undefined : NO_SHOTS_SECRETS(gw) ? NO_SHOTS : true);
   const dlDir = resolve(o.downloadDir ?? join(gw.store.dir, "downloads", name));
 
   for (let i = 0; i < steps.length; i++) {
     const s = steps[i];
-    const t0 = Date.now();
+    const t0 = Date.now(), nd = downloads.length;
     // a step that downloads: it, and the download, must be done within downloadTimeoutMs of its start; the file is saved when the step is done
     const dlMs = o.downloadTimeoutMs ?? 60000;
     // shortcut: a download must start within 5 s of its step, when to upgrade: a page whose download starts later
@@ -114,13 +175,16 @@ export async function runFlow<T>(gw: Ghostwright, name: string, params: Record<s
       } finally { clearTimeout(timer); }
     };
     try {
-      const rep = await bounded(runStep(gw, s, sparams, saved, output, steps.slice(0, i + 1).some(usesParams), o.deferReads ? needsRead : undefined, (recipe.meta?.read_settle as Record<string, { first: number; gap: number }> | undefined)?.[s.id], recipe.output));
+      const { value: got, ...rep } = await bounded(runStep(gw, s, sparams, saved, output, steps.slice(0, i + 1).some(usesParams), o.deferReads ? needsRead : undefined, (recipe.meta?.read_settle as Record<string, { first: number; gap: number }> | undefined)?.[s.id], recipe.output));
       reports.push({ id: s.id, kind: s.kind, ms: Date.now() - t0, ...rep });
       if (s.download && !rep.skipped) await collect();
+      if (trail) trail.push(await describe(gw, s, sparams, rep.skipped ? "skipped" : "ok", { ms: Date.now() - t0, layer: rep.layer, returned: got, ...(downloads.length > nd ? { saved: downloads.slice(nd).map(d => d.name) } : {}), ...(rep.skipped ? { reason: "a read the caller must do (needs_read)" } : {}) }, shots()));
       gw.tracer.write("step", { step: s.id, kind: s.kind, status: "ok", layer: rep.layer, by: rep.by, ms: Date.now() - t0 });
     } catch (e) {
       const why = e instanceof StepFail ? e.why : (e as Error).message;
       gw.tracer.write("step", { step: s.id, kind: s.kind, status: "failed", reason: why });
+      const ent = trail && await describe(gw, s, sparams, s.optional ? "skipped" : "failed", { ms: Date.now() - t0, reason: why }, shots());
+      if (ent) trail!.push(ent);
       // a guard or a secret rule said no: not repaired another way
       if (e instanceof FlowError || e instanceof SecretOriginError || e instanceof SecretNotAllowedError || (e instanceof GhostwrightError && e.code.startsWith("secret_"))) throw e;
       if (s.optional) { reports.push({ id: s.id, kind: s.kind, layer: "replay", ms: Date.now() - t0, skipped: true }); continue; }
@@ -160,6 +224,7 @@ export async function runFlow<T>(gw: Ghostwright, name: string, params: Record<s
       i = at + fresh.length - 1;
       repaired.push(s.id, ...gone);
       reports.push({ id: s.id, kind: s.kind, layer: "repair", ms: Date.now() - t0, repaired: true });
+      if (ent) Object.assign(ent, { status: "repaired", layer: "repair", ms: Date.now() - t0, page: undefined, ...(shots() ? await describe(gw, s, sparams, "ok", {}, shots()).then(d => ({ shot: d.shot, noShot: d.noShot })) : {}) });
       if (s.download) await collect();
     }
   }
@@ -340,7 +405,7 @@ export function shownTokens(s: string): string {
   return s.replace(TOKEN, (_m, kind: string, n: string, field?: string) => `%${kind === "totp" ? "TOTP:" : ""}${n}${field ? ":" + field : ""}%`);
 }
 
-async function runStep(gw: Ghostwright, s: Step, params: Record<string, unknown>, saved: Record<string, unknown>, output: Record<string, unknown>, loose = false, defer?: NeedsRead[], settle?: { first: number; gap: number }, outSchema?: Recipe["output"]): Promise<Omit<StepReport, "id" | "kind" | "ms">> {
+async function runStep(gw: Ghostwright, s: Step, params: Record<string, unknown>, saved: Record<string, unknown>, output: Record<string, unknown>, loose = false, defer?: NeedsRead[], settle?: { first: number; gap: number }, outSchema?: Recipe["output"]): Promise<Omit<StepReport, "id" | "kind" | "ms"> & { value?: unknown }> {
   const act = async (a: Action) => {
     const t0 = Date.now();
     const r = a.action === "upload" ? await gw.upload(a) : await gw.session.act(a);
@@ -568,7 +633,7 @@ async function runStep(gw: Ghostwright, s: Step, params: Record<string, unknown>
         const e = validate(s.output_schema, coerce(s.output_schema, how.into ? { [how.into]: value } : value));
         if (e) throw new StepFail("the extracted data no longer fits: " + e);
       }
-      return { layer };
+      return { layer, value };
     }
     case "assert": {
       let ok = false;
