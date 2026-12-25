@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { paramsSchema } from "../../src/recipe.js";
-import { checkInput, skillInputSchema } from "../../src/mcp.js";
+import { templatizeTokens } from "../../src/recipe.js";
+import { checkInput, notSaved, skillInputSchema } from "../../src/mcp.js";
 import { Secrets, allowDomainPatterns, originAllowed, parseSecret } from "../../src/secrets.js";
 
 describe("mcp: params -> tool input schema", () => {
@@ -82,5 +83,26 @@ describe("mcp: wrong input gets a message naming the field", () => {
 describe("run --secret: the flow stores the secret's name", () => {
   it("the recipe token is {{secret:NAME}} for the name given, not for the variable", () => {
     expect(new Secrets({ login: parseSecret("login=MY_ENV_VAR@https://a.test")[1] }).tokenOf("login")).toBe("{{secret:LOGIN}}");
+  });
+});
+
+describe("mcp: save refuses a flow with inputs that hardwires a page value", () => {
+  it("the not-saved text lists each step and gives both ways out", () => {
+    const t = notSaved([{ step: "s3", tokens: ["INV-100"] }, { step: "s5", tokens: ["4521", "B-7"] }]);
+    expect(t).toMatch(/^NOT SAVED \(nothing was saved; the recording is still open\)/);
+    expect(t).toMatch(/step s3 \(the exact value "INV-100"\); step s5 \(the exact value "4521", "B-7"\)/);
+    expect(t).toMatch(/discard, then learn again.*read\(\).*click or choose the element.*accept_literals: true/);
+  });
+});
+
+describe("a read value inside an element name", () => {
+  const reads = { "saved.s3.invoice": "INV-4821", "saved.s3.n": "45", "saved.s3.who": "Ada", "saved.s3.sku": "A12" };
+  it("becomes a reference only as a whole identifier-like token", () => {
+    const used: string[] = [];
+    expect(templatizeTokens("Download INV-4821 now", reads, used)).toBe("Download {{saved.s3.invoice}} now");
+    expect(used).toEqual(["saved.s3.invoice"]);
+    expect(templatizeTokens("Download INV-48215", reads)).toBe("Download INV-48215");   // not a whole token
+    expect(templatizeTokens("Open Ada, 45 items", reads)).toBe("Open Ada, 45 items");   // digit-free / short
+    expect(templatizeTokens("Part A12", reads)).toBe("Part {{saved.s3.sku}}");
   });
 });

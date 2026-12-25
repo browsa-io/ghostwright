@@ -57,7 +57,7 @@ Recording is done through the MCP server, where you are the model:
 npx -y ghostwright mcp --store .ghostwright
 ```
 
-Add it to your agent with `npx -y ghostwright mcp install` (Claude Code, Cursor, VS Code, Codex; `--print` shows the file first), or as a stdio server (Claude Code: `claude mcp add --scope project ghostwright -- npx -y ghostwright mcp`). Then `learn`, `open`, `do`, `read`, `save`; the saved flow is a tool named `skill_<name>`. See docs/mcp.md in the package. `do` also takes `action: "upload"` with `path: "%param%"`, and `read` lists `%saved.<step>.<field>%` placeholders for later steps; options `--downloads <dir>` and `--allow-upload-outside-cwd`.
+Add it to your agent with `npx -y ghostwright mcp install` (Claude Code, Cursor, VS Code, Codex; `--print` shows the file first), or as a stdio server (Claude Code: `claude mcp add --scope project ghostwright -- npx -y ghostwright mcp`). Then `learn`, `open`, `do`, `read`, `save`; the saved flow is a tool named `skill_<name>`. See docs/mcp.md in the package. `save` over MCP refuses a flow with inputs that clicks a name holding an identifier (INV-100) taken from the page without a `read`; it says what to do, or `accept_literals: true`. `do` also takes `action: "upload"` with `path: "%param%"`, and `read` lists `%saved.<step>.<field>%` placeholders for later steps; options `--downloads <dir>` and `--allow-upload-outside-cwd`.
 
 ## Rules
 

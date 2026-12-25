@@ -125,6 +125,20 @@ export function identifiers(s: Step): string[] {
   return [...new Set((String(text ?? "").replace(/\{\{[^}]*\}\}/g, " ").match(/[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*/g) || []).filter(t => t.length >= 3 && /\d/.test(t)))].slice(0, 3);
 }
 
+/**
+ * In an element name or a chosen option: a token that is, as a whole, an identifier-like value (3+ characters, a digit)
+ * an earlier read returned, written as {{saved.<step>.<path>}} ("Download INV-4821" -> "Download {{saved.s3.invoice}}").
+ * `used` gets the keys. Typed text keeps the whole-value rule (templatizeReads).
+ */
+export function templatizeTokens(s: string, reads: Record<string, string> | undefined, used?: string[]): string {
+  return s.replace(/[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*/g, t => {
+    const k = t.length >= 3 && /\d/.test(t) ? Object.keys(reads || {}).find(x => reads![x] === t) : undefined;
+    if (!k) return t;
+    used?.push(k);
+    return `{{${k}}}`;
+  });
+}
+
 export function readLeaves(step: string, placed: unknown): Record<string, string> {
   const out: Record<string, string> = {};
   const walk = (v: unknown, path: string) => {

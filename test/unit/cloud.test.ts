@@ -99,9 +99,10 @@ describe("Browsa cloud", () => {
       { id: "s3", kind: "type", target: { role: "textbox", name: "Q" }, text: "{{saved.s2.rows.0.order}}" },
       { id: "s4", kind: "navigate", url: "https://x.test/o/{{saved.s2.rows.1.order}}?a={{ saved.s2.rows.0.order }}" },
       { id: "s5", kind: "click", target: { role: "link", name: "{{saved.s2.rows.0.order}}" } },
+      { id: "s5b", kind: "click", target: { role: "link", name: "Download {{saved.s2.rows.0.order}}" } },
       { id: "s6", kind: "select", target: { role: "combobox", name: "P" }, value: "{{saved.s2.rows}}" },
     ] as never });
-    expect(r.steps.map(x => x.id)).toEqual(["s2", "s2_ref", "s3", "s4", "s5", "s6"]);
+    expect(r.steps.map(x => x.id)).toEqual(["s2", "s2_ref", "s3", "s4", "s5", "s5b", "s6"]);
     expect(r.steps[0].save_as).toBeUndefined();
     expect(r.steps[0].how?.into).toBe("rows");                        // the read stays in the output
     expect(r.steps[1]).toMatchObject({ save_as: "s2_ref", how: { css: "tr", fields: { order: "td" } } });
@@ -109,7 +110,8 @@ describe("Browsa cloud", () => {
     expect(r.steps[2].text).toBe("{{s2_ref.0.order}}");
     expect(r.steps[3].url).toBe("https://x.test/o/{{s2_ref.1.order}}?a={{s2_ref.0.order}}");
     expect(r.steps[4].target?.name).toBe("{{s2_ref.0.order}}");
-    expect(r.steps[5].value).toBe("{{s2_ref}}");
+    expect(r.steps[5].target?.name).toBe("Download {{s2_ref.0.order}}");
+    expect(r.steps[6].value).toBe("{{s2_ref}}");
     expect(JSON.stringify(r.steps)).not.toContain("saved.");
     // a reference to an empty value fails the run: one assertion per distinct value, after the twin
     expect(r.assertions?.filter(x => x.after === "s2_ref").map(x => x.expr)).toEqual([

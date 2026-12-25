@@ -93,7 +93,7 @@ const TOOLS = [
     inputSchema: { type: "object", properties: { name: { type: "string", description: "a-z, 0-9 and - only" }, description: { type: "string", description: "what the skill does, shown to agents that use it" }, params: { type: "object", description: "example value per input (string, number or boolean), e.g. { \"query\": \"laptop\" }" } }, required: ["name", "description"] },
     annotations: note("Start recording a skill", { openWorldHint: false }),
   },
-  { name: "save", description: "Save the recording as a skill: a tool named skill_<name> appears. Returns warnings (a step left out, a read that will need you on every run, a param no step uses).", inputSchema: { type: "object", properties: {} }, annotations: note("Save the skill", { openWorldHint: false }) },
+  { name: "save", description: "Save the recording as a skill: a tool named skill_<name> appears. Returns warnings (a step left out, a read that will need you on every run, a param no step uses). A skill with inputs is NOT saved while a click or option holds an identifier (INV-100) taken from the page without a read(): the reply says what to do; accept_literals: true saves it as it is.", inputSchema: { type: "object", properties: { accept_literals: { type: "boolean", description: "save although a step keeps an identifier as one fixed value, because it is the same for every input" } } }, annotations: note("Save the skill", { openWorldHint: false }) },
   { name: "discard", description: "Stop recording without saving.", inputSchema: { type: "object", properties: {} }, annotations: note("Discard the recording", { openWorldHint: false }) },
   { name: "result", description: "The reply of a call that answered running: true. Returns it when it has finished (kept until read), else waits for it again up to the same time limit. While a call runs, other tools answer busy.", inputSchema: { type: "object", properties: {} }, annotations: note("Get the rest of a long call", { readOnlyHint: true, openWorldHint: false }) },
   { name: "skills", description: "The saved skills.", inputSchema: { type: "object", properties: {} }, annotations: note("List skills", { readOnlyHint: true, openWorldHint: false }) },
@@ -184,8 +184,11 @@ export async function runMcp(o: McpOptions = {}): Promise<void> {
       }
       case "save": {
         if (!flow) throw new GhostwrightError("flow_closed", "not recording: call learn first");
-        warned.length = 0;
         const params = g.recorder?.params || {};
+        const lits = g.recorder?.literals ?? [];
+        // a skill with inputs and a value hardwired to what was seen: the agent reads warnings and saves anyway, so not saved; the recording stays open
+        if (lits.length && Object.keys(params).length && a.accept_literals !== true) return text(g, notSaved(lits), true);
+        warned.length = 0;
         const recipe = await flow.save();
         flow = null;
         recipe.meta = { ...recipe.meta, description: g.secrets.scrub(desc), ...(wrapped && Object.keys(recipe.output.properties || {}).join() === "value" ? { unwrap: true } : {}) };
@@ -264,6 +267,12 @@ export async function runMcp(o: McpOptions = {}): Promise<void> {
   process.stdin.on("end", () => void server.close());
   await new Promise<void>(res => { server.onclose = () => res(); });
   await (gw as Ghostwright | null)?.close();
+}
+
+/** the reply of save when a flow with inputs holds an identifier it took from the page; one step cannot be re-recorded, so the way out is discard + learn again */
+export function notSaved(lits: { step: string; tokens: string[] }[]): string {
+  const steps = lits.map(l => `step ${l.step} (the exact value ${l.tokens.map(t => JSON.stringify(t)).join(", ")})`).join("; ");
+  return `NOT SAVED (nothing was saved; the recording is still open). This skill takes inputs, but ${steps} would be used for every input. Either (1) record it again so the value comes from the page: call discard, then learn again with the same params, repeat the steps, and before each step listed call read() on the value that appears in its name (here the id) and then click or choose the element as before: the click is tied to what the read returned (one step cannot be re-recorded alone); or (2) if the value really is the same for every input, call save again with accept_literals: true.`;
 }
 
 const safeName = (n: string) => { try { return recipeName(n); } catch { return ""; } };

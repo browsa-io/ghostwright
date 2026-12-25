@@ -329,7 +329,7 @@ export function wholeLink(value: string, base: string, readOrigin: string | unde
 function hardwired(s: Step, why: string): string {
   const t = identifiers(s);
   if (!t.length || !/not found|no element matches/i.test(why)) return "";
-  return `; this step was recorded with the exact value ${t.map(x => JSON.stringify(x)).join(", ")}, so it only finds that one: record it again, read() the value first, then click using %saved.sN.path% (or pass it as an input)`;
+  return `; this step was recorded with the exact value ${t.map(x => JSON.stringify(x)).join(", ")}, so it only finds that one: record it again, read() the value that appears in the name first, then click the element (or pass it as an input)`;
 }
 
 /** @internal the origin of an address ("" when it has none) */

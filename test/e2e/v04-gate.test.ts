@@ -8,7 +8,7 @@ import { mockModel } from "../mock-model.js";
 import { recipeErrors } from "../recipe-schema.js";
 import { startSite, type Site } from "../v04-site.js";
 import { open, tempStore } from "./helpers.js";
-import { connect } from "./mcp-helpers.js";
+import { connect, whole } from "./mcp-helpers.js";
 
 let site: Site, base: string, work: string;
 beforeAll(async () => { work = mkdtempSync(join(process.cwd(), ".gw04g-")); site = await startSite(); base = site.base; });
@@ -239,11 +239,11 @@ describe("0.4 second gate", () => {
       const bad = await s.call("do", { action: "click", id: s.id(open1.text, "Does nothing") });
       expect(bad.error).toBe(true);
       const dl = await s.call("do", { action: "click", id: s.id(open1.text, "Download INV-100") });
-      expect(dl.text).toMatch(/literal: step s2 is saved with the exact value "INV-100": if it depends on the input, discard this step's recording, read\(\) the value, then click using %saved\.sN\.path% \(or pass it as an input\)/);
+      expect(dl.text).toMatch(/literal: step s2 is saved with the exact value "INV-100": if it depends on the input, discard, learn again and this time read\(\) the value that appears in the name, then click the element \(or pass it as an input\)/);
       const saved = await s.call("save");
       const w = saved.json.warnings.join("\n");
       expect(w).toMatch(/1 instruction failed while recording/);
-      expect(w).toMatch(/step s2 is saved with the exact value "INV-100": if it depends on the input, discard this step's recording/);
+      expect(w).toMatch(/step s2 is saved with the exact value "INV-100": if it depends on the input, discard, learn again and this time read/);
     } finally { await s.close(); }
     const s2 = await connect();
     try {
@@ -257,6 +257,76 @@ describe("0.4 second gate", () => {
       const saved = await s2.call("save");
       expect(saved.json.warnings.join("\n")).toMatch(/step s3 uses \{\{saved\.s2\.invoice\}\}/);
     } finally { await s2.close(); }
+  }, 90_000);
+
+  it("save over MCP refuses a flow with inputs that holds an identifier from the page; re-recorded with a read, accepted, or without inputs it saves", async () => {
+    const s = await connect();
+    const rd = { what: "the latest invoice number", schema: { type: "object", properties: { invoice: { type: "string" } }, required: ["invoice"] }, answer: { invoice: "A-1042" } };
+    try {
+      await s.call("learn", { name: "inv-a", description: "d", params: { customer: "Ada" } });
+      const o = await s.call("open", { url: `${base}/v04.html` });
+      await s.call("do", { action: "type", id: s.id(o.text, "Filter invoices"), text: "%customer%" });
+      await s.call("do", { action: "click", id: s.id(o.text, "A-1042") });
+      const no = await s.call("save");
+      expect(no.error).toBe(true);
+      expect(no.text).toMatch(/^NOT SAVED .*step s3 \(the exact value "A-1042"\).*call discard, then learn again with the same params.*click or choose the element.*accept_literals: true/);
+      expect((await s.call("skills")).json).toEqual([]);
+      // the recording is still open: accept_literals saves it as it is
+      const yes = await s.call("save", { accept_literals: true });
+      expect(yes.json.saved).toBe("skill_inv-a");
+      expect(yes.json.warnings.join("\n")).toMatch(/exact value "A-1042"/);
+
+      // re-recorded: read first, click by the reference
+      await s.call("learn", { name: "inv-b", description: "d", params: { customer: "Ada" } });
+      const o2 = await s.call("open", { url: `${base}/v04.html` });
+      const r = await s.call("read", rd);
+      expect(r.error, r.text).toBe(false);
+      await s.call("do", { action: "type", id: s.id(o2.text, "Filter invoices"), text: "%customer%" });
+      expect((await s.call("do", { action: "click", id: s.id(o2.text, "A-1042") })).error).toBe(false);
+      const sb = await s.call("save"); expect(sb.text).toMatch(/skill_inv-b/); expect(sb.json.warnings.join("\n")).not.toMatch(/exact value/);
+
+      // no inputs: saved as before
+      await s.call("learn", { name: "inv-c", description: "d" });
+      const o3 = await s.call("open", { url: `${base}/v04.html` });
+      await s.call("do", { action: "click", id: s.id(o3.text, "A-1042") });
+      expect((await s.call("save")).json.saved).toBe("skill_inv-c");
+    } finally { await s.close(); }
+  }, 90_000);
+
+  it("a read value inside a clicked name is a reference: read then click saves and replays for another customer; literal: true keeps it and save refuses", async () => {
+    const dir = tempStore();
+    const s = await connect(["--downloads", dir]);
+    const rd = { what: "the latest invoice number", schema: { type: "object", properties: { invoice: { type: "string" } }, required: ["invoice"] }, answer: { invoice: "A-1042" } };
+    try {
+      await s.call("learn", { name: "inv-d", description: "d", params: { customer: "Ada" } });
+      const o = await s.call("open", { url: `${base}/v04.html` });
+      const r = await s.call("read", rd);
+      expect(r.error, r.text).toBe(false);
+      await s.call("do", { action: "type", id: s.id(o.text, "Filter invoices"), text: "%customer%" });
+      const c = await s.call("do", { action: "click", id: s.id(o.text, "Download A-1042"), download: true });
+      expect(c.error, c.text).toBe(false);
+      expect(c.text).toMatch(/reference: step s4 uses \{\{saved\.s2\.invoice\}\}/);
+      expect(c.text).not.toMatch(/\nliteral: step/);
+      const saved = await s.call("save");
+      expect(saved.json?.saved, saved.text).toBe("skill_inv-d");
+      expect(saved.json.warnings.join("\n")).not.toMatch(/exact value/);
+      site.st.invoice = "B-2077";
+      const run = await whole(s, "skill_inv-d", { customer: "Bo" });
+      expect(run.error, run.text).toBe(false);
+      expect(run.json.downloads.map((d: any) => d.name)).toEqual(["invoice-B-2077.txt"]);
+
+      // literal: true keeps the literal; with inputs, save refuses
+      site.st.invoice = "A-1042";
+      await s.call("learn", { name: "inv-e", description: "d", params: { customer: "Ada" } });
+      const o2 = await s.call("open", { url: `${base}/v04.html` });
+      await s.call("read", rd);
+      await s.call("do", { action: "type", id: s.id(o2.text, "Filter invoices"), text: "%customer%" });
+      const l = await s.call("do", { action: "click", id: s.id(o2.text, "Download A-1042"), download: true, literal: true });
+      expect(l.text).toMatch(/\nliteral: step s4 is saved with the exact value "A-1042"/);
+      const no = await s.call("save");
+      expect(no.error).toBe(true);
+      expect(no.text).toMatch(/^NOT SAVED/);
+    } finally { await s.close(); }
   }, 90_000);
 
   it("a reference that is the whole address opens it: a path, a full address on the same origin; another host is refused unless allowed", async () => {
@@ -340,7 +410,7 @@ describe("0.4 second gate", () => {
       await gw.goto(`${base}/v04b.html`);
       const e: any = await gw.run("hard").catch(x => x);
       expect(e).toBeInstanceOf(FlowError);
-      expect(e.message).toMatch(/this step was recorded with the exact value "INV-999", so it only finds that one: record it again, read\(\) the value first/);
+      expect(e.message).toMatch(/this step was recorded with the exact value "INV-999", so it only finds that one: record it again, read\(\) the value that appears in the name first/);
     } finally { await gw.close(); }
   }, 120_000);
 

@@ -14,7 +14,7 @@ import { ActionError, ChallengeError, CostLimitError, GhostwrightError, NoModelE
 import { purchaseReason, SUBMIT_GUARD } from "./guard.js";
 import { defaultCacheDir, isTransient, parseJSON, resolveModel, retryDelay, type ModelClient, type ModelSpec, type Price } from "./model/index.js";
 import * as P from "./model/prompts.js";
-import { identifiers, paramsSchema, readLeaves, recipeName, render, templatize, templatizePath, templatizeReads, templatizeUrl, type Effect, type Recipe, type Step } from "./recipe.js";
+import { identifiers, paramsSchema, readLeaves, recipeName, render, templatize, templatizePath, templatizeReads, templatizeTokens, templatizeUrl, type Effect, type Recipe, type Step } from "./recipe.js";
 import { checkUploadPath, hostsOf, originOfUrl, place, runFlow, shownTokens, wholeLink, type RunOptions, type RunResult } from "./replay.js";
 import { coerce, toSchema, type JSONSchema, type SchemaLike } from "./schema.js";
 import { placeholders, planText, SecretNotAllowedError, Secrets, type SecretRef } from "./secrets.js";
@@ -458,7 +458,7 @@ export class Ghostwright {
     const lines = [...new Set(used)].map(k => {
       const v = rec.reads?.[k] ?? "";
       (rec.autoRefs ??= []).push({ step, key: k, value: v });
-      return `step ${step} uses {{${k}}}, the value read earlier (${JSON.stringify(v.slice(0, 40))}), where you gave exactly that text; a replay uses what that read returns then. To keep the literal, repeat the call with literal: true`;
+      return `step ${step} uses {{${k}}}, the value read earlier (${JSON.stringify(v.slice(0, 40))}), where you gave exactly that text (or the element's name or chosen option held it as a whole token); a replay uses what that read returns then. To keep the literal, repeat the call with literal: true`;
     });
     return "\nreference: " + this.secrets.scrub(lines.join("\n"));
   }
@@ -877,7 +877,7 @@ export class Ghostwright {
     if (rec && chk.ok) {
       const used: string[] = [];
       const s = toStep(a, target, recipeText, chk.effect, this.secrets.scrub(r.action), rec.params, this.session.currentURL, o.literal ? undefined : rec.reads, used);
-      if (s) { if (r.downloads.length) s.download = true; if (o.download && late) s.download_after_ms = late; s.id = this.stepId(); rec.steps.push(s); note = this.noteRefs(s.id, used) + (o.literal ? "" : this.noteLiterals(s)); this.stamp(); for (const h of hostsOf(this.session.currentURL)) rec.hosts.add(h); }
+      if (s) { if (r.downloads.length) s.download = true; if (o.download && late) s.download_after_ms = late; s.id = this.stepId(); rec.steps.push(s); note = this.noteRefs(s.id, used) + this.noteLiterals(s); this.stamp(); for (const h of hostsOf(this.session.currentURL)) rec.hosts.add(h); }
       else rec.failed.push(this.secrets.scrub(r.action));
     } else if (rec) rec.failed.push(this.secrets.scrub(r.action));
     return { ok: chk.ok, action: this.secrets.scrub(r.action), result: this.secrets.scrub(r.text) + note, reason: chk.reason, meta: this.end(b) };
@@ -1364,7 +1364,7 @@ export class Flow {
 
 /** @internal the one line that says a step holds an identifier-like value as it is, and what to do */
 export function literalLine(step: string, tokens: string[]): string {
-  return `step ${step} is saved with the exact value ${tokens.map(t => JSON.stringify(t)).join(", ")}: if it depends on the input, discard this step's recording, read() the value, then click using %saved.sN.path% (or pass it as an input)`;
+  return `step ${step} is saved with the exact value ${tokens.map(t => JSON.stringify(t)).join(", ")}: if it depends on the input, discard, learn again and this time read() the value that appears in the name, then click the element (or pass it as an input)`;
 }
 
 /** What an action did, in a few words: navigated, changed, no change; for typing, what the field now holds. */
@@ -1564,7 +1564,8 @@ export function toStep(a: Action, target: Target | null, recipeText: string | un
   const pv = stringify(params as Record<string, unknown>);
   const tu = (s: string) => templatizeUrl(templatizeUrl(s, pv), reads ?? {}, used);
   // locators that contain a param value replay with the next run's value
-  const tg = target ? (Object.fromEntries(Object.entries(target).map(([k, v]) => [k, k === "xpath" ? v : tz(String(v))])) as Target) : undefined;
+  const tn = (s: string) => templatizeTokens(s, reads, used);
+  const tg = target ? (Object.fromEntries(Object.entries(target).map(([k, v]) => [k, k === "xpath" ? v : k === "name" ? tn(tz(String(v))) : tz(String(v))])) as Target) : undefined;
   const base = { id: "", goal: goal.slice(0, 500), effect: effect.kind === "navigate" && effect.path ? { ...effect, path: templatizeUrl(templatizePath(effect.path, params), reads ?? {}, used) } : effect };
   switch (a.action) {
     case "click": return tg ? { ...base, kind: "click", target: tg } : null;
@@ -1573,7 +1574,7 @@ export function toStep(a: Action, target: Target | null, recipeText: string | un
     case "hover": return tg ? { ...base, kind: "wait", for: { target: tg }, hover: true } : null;
     case "type": return tg ? { ...base, kind: "type", target: tg, text: tz(recipeText ?? a.text ?? ""), clear: a.clear, submit: a.submit || undefined } : null;
     case "upload": return tg ? { ...base, kind: "type", target: tg, text: recipeText ?? "", upload: true } : null;
-    case "select": return tg ? { ...base, kind: "select", target: tg, value: tz(a.option || "") } : null;
+    case "select": return tg ? { ...base, kind: "select", target: tg, value: tn(tz(a.option || "")) } : null;
     case "press": return { ...base, kind: "press", keys: a.keys };
     case "scroll": return { ...base, kind: "scroll", value: a.to ?? String(a.dy ?? 600), ...(tg && (a.to || a.dy) ? { target: tg } : {}) };
     case "navigate": return { ...base, kind: "navigate", url: tu(a.url || pageURL) };
